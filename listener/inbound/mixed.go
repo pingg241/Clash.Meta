@@ -81,13 +81,13 @@ func (m *Mixed) Listen(tunnel C.Tunnel) error {
 			m.Additions()...,
 		)
 		if err != nil {
-			return err
+			return errors.Join(err, m.Close())
 		}
 		m.l = append(m.l, l)
 		if m.udp {
 			lUDP, err := socks.NewUDP(addr, tunnel, m.Additions()...)
 			if err != nil {
-				return err
+				return errors.Join(err, m.Close())
 			}
 			m.lUDP = append(m.lUDP, lUDP)
 		}
@@ -99,13 +99,17 @@ func (m *Mixed) Listen(tunnel C.Tunnel) error {
 // Close implements constant.InboundListener
 func (m *Mixed) Close() error {
 	var errs []error
-	for _, l := range m.l {
+	tcpListeners := m.l
+	udpListeners := m.lUDP
+	m.l = nil
+	m.lUDP = nil
+	for _, l := range tcpListeners {
 		err := l.Close()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("close tcp listener %s err: %w", l.Address(), err))
 		}
 	}
-	for _, l := range m.lUDP {
+	for _, l := range udpListeners {
 		err := l.Close()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("close udp listener %s err: %w", l.Address(), err))

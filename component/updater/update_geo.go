@@ -22,29 +22,33 @@ import (
 )
 
 var (
-	autoUpdate     bool
-	updateInterval int
+	autoUpdate     atomic.Bool
+	updateInterval atomic.Int64
 
 	updatingGeo atomic.Bool
 )
 
 func GeoAutoUpdate() bool {
-	return autoUpdate
+	return autoUpdate.Load()
 }
 
 func GeoUpdateInterval() int {
-	return updateInterval
+	return int(updateInterval.Load())
 }
 
 func SetGeoAutoUpdate(newAutoUpdate bool) {
-	autoUpdate = newAutoUpdate
+	autoUpdate.Store(newAutoUpdate)
 }
 
 func SetGeoUpdateInterval(newGeoUpdateInterval int) {
-	updateInterval = newGeoUpdateInterval
+	updateInterval.Store(int64(newGeoUpdateInterval))
 }
 
 func UpdateMMDB() (err error) {
+	return updateMMDB(context.Background())
+}
+
+func updateMMDB(ctx context.Context) (err error) {
 	sendGeoUpdateStatus("MMDB", true, false, nil)
 	var skipped bool
 	defer func() { sendGeoUpdateStatus("MMDB", false, skipped, err) }()
@@ -54,7 +58,7 @@ func UpdateMMDB() (err error) {
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
 		oldHash = utils.MakeHash(buf)
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
+	data, hash, err := vehicle.Read(ctx, oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download MMDB database file: %w", err)
 	}
@@ -71,6 +75,9 @@ func UpdateMMDB() (err error) {
 		return fmt.Errorf("invalid MMDB database file: %s", err)
 	}
 	_ = instance.Close()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 
 	defer mmdb.ReloadIP()
 	mmdb.IPInstance().Reader.Close() //  mmdb is loaded with mmap, so it needs to be closed before overwriting the file
@@ -81,6 +88,10 @@ func UpdateMMDB() (err error) {
 }
 
 func UpdateASN() (err error) {
+	return updateASN(context.Background())
+}
+
+func updateASN(ctx context.Context) (err error) {
 	sendGeoUpdateStatus("ASN", true, false, nil)
 	var skipped bool
 	defer func() { sendGeoUpdateStatus("ASN", false, skipped, err) }()
@@ -90,7 +101,7 @@ func UpdateASN() (err error) {
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
 		oldHash = utils.MakeHash(buf)
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
+	data, hash, err := vehicle.Read(ctx, oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download ASN database file: %w", err)
 	}
@@ -107,6 +118,9 @@ func UpdateASN() (err error) {
 		return fmt.Errorf("invalid ASN database file: %s", err)
 	}
 	_ = instance.Close()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 
 	defer mmdb.ReloadASN()
 	mmdb.ASNInstance().Reader.Close() //  mmdb is loaded with mmap, so it needs to be closed before overwriting the file
@@ -117,6 +131,10 @@ func UpdateASN() (err error) {
 }
 
 func UpdateGeoIp() (err error) {
+	return updateGeoIP(context.Background())
+}
+
+func updateGeoIP(ctx context.Context) (err error) {
 	sendGeoUpdateStatus("GEOIP", true, false, nil)
 	var skipped bool
 	defer func() { sendGeoUpdateStatus("GEOIP", false, skipped, err) }()
@@ -128,7 +146,7 @@ func UpdateGeoIp() (err error) {
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
 		oldHash = utils.MakeHash(buf)
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
+	data, hash, err := vehicle.Read(ctx, oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download GeoIP database file: %w", err)
 	}
@@ -143,6 +161,9 @@ func UpdateGeoIp() (err error) {
 	if _, err = geoLoader.LoadIPByBytes(data, "cn"); err != nil {
 		return fmt.Errorf("invalid GeoIP database file: %s", err)
 	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 
 	defer geodata.ClearGeoIPCache()
 	if err = vehicle.Write(data); err != nil {
@@ -152,6 +173,10 @@ func UpdateGeoIp() (err error) {
 }
 
 func UpdateGeoSite() (err error) {
+	return updateGeoSite(context.Background())
+}
+
+func updateGeoSite(ctx context.Context) (err error) {
 	sendGeoUpdateStatus("GEOSITE", true, false, nil)
 	var skipped bool
 	defer func() { sendGeoUpdateStatus("GEOSITE", false, skipped, err) }()
@@ -163,7 +188,7 @@ func UpdateGeoSite() (err error) {
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
 		oldHash = utils.MakeHash(buf)
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
+	data, hash, err := vehicle.Read(ctx, oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download GeoSite database file: %w", err)
 	}
@@ -178,6 +203,9 @@ func UpdateGeoSite() (err error) {
 	if _, err = geoLoader.LoadSiteByBytes(data, "cn"); err != nil {
 		return fmt.Errorf("invalid GeoSite database file: %s", err)
 	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 
 	defer geodata.ClearGeoSiteCache()
 	if err = vehicle.Write(data); err != nil {
@@ -186,25 +214,25 @@ func UpdateGeoSite() (err error) {
 	return nil
 }
 
-func updateGeoDatabases() error {
+func updateGeoDatabases(ctx context.Context) error {
 	defer runtime.GC()
 
-	b := errgroup.Group{}
+	b, ctx := errgroup.WithContext(ctx)
 
 	if geodata.GeoIpEnable() {
 		if geodata.GeodataMode() {
-			b.Go(UpdateGeoIp)
+			b.Go(func() error { return updateGeoIP(ctx) })
 		} else {
-			b.Go(UpdateMMDB)
+			b.Go(func() error { return updateMMDB(ctx) })
 		}
 	}
 
 	if geodata.ASNEnable() {
-		b.Go(UpdateASN)
+		b.Go(func() error { return updateASN(ctx) })
 	}
 
 	if geodata.GeoSiteEnable() {
-		b.Go(UpdateGeoSite)
+		b.Go(func() error { return updateGeoSite(ctx) })
 	}
 
 	return b.Wait()
@@ -212,24 +240,54 @@ func updateGeoDatabases() error {
 
 var ErrGetDatabaseUpdateSkip = errors.New("GEO database is updating, skip")
 
-func UpdateGeoDatabases() error {
-	log.Infoln("[GEO] Start updating GEO database")
-
-	if updatingGeo.Load() {
+func UpdateGeoResource(geoType string) error {
+	if !beginGeoUpdate() {
 		return ErrGetDatabaseUpdateSkip
 	}
+	defer endGeoUpdate()
 
-	updatingGeo.Store(true)
-	defer updatingGeo.Store(false)
+	switch geoType {
+	case "MMDB":
+		return UpdateMMDB()
+	case "ASN":
+		return UpdateASN()
+	case "GEOIP":
+		return UpdateGeoIp()
+	case "GEOSITE":
+		return UpdateGeoSite()
+	default:
+		return fmt.Errorf("unsupported GEO resource type %q", geoType)
+	}
+}
+
+func UpdateGeoDatabases() error {
+	return updateGeoDatabasesWithContext(context.Background())
+}
+
+func updateGeoDatabasesWithContext(ctx context.Context) error {
+	log.Infoln("[GEO] Start updating GEO database")
+
+	if !beginGeoUpdate() {
+		return ErrGetDatabaseUpdateSkip
+	}
+	defer endGeoUpdate()
 
 	log.Infoln("[GEO] Updating GEO database")
 
-	if err := updateGeoDatabases(); err != nil {
+	if err := updateGeoDatabases(ctx); err != nil {
 		log.Errorln("[GEO] update GEO database error: %s", err.Error())
 		return err
 	}
 
 	return nil
+}
+
+func beginGeoUpdate() bool {
+	return updatingGeo.CompareAndSwap(false, true)
+}
+
+func endGeoUpdate() {
+	updatingGeo.Store(false)
 }
 
 func getUpdateTime() (time time.Time, err error) {
@@ -252,35 +310,7 @@ func getUpdateTime() (time time.Time, err error) {
 }
 
 func RegisterGeoUpdater() {
-	if updateInterval <= 0 {
-		log.Errorln("[GEO] Invalid update interval: %d", updateInterval)
-		return
+	if err := RegisterGeoUpdaterWithCancel(); err != nil {
+		log.Errorln("[GEO] Register GEO updater error: %s", err)
 	}
-
-	go func() {
-		ticker := time.NewTicker(time.Duration(updateInterval) * time.Hour)
-		defer ticker.Stop()
-
-		lastUpdate, err := getUpdateTime()
-		if err != nil {
-			log.Errorln("[GEO] Get GEO database update time error: %s", err.Error())
-			return
-		}
-
-		log.Infoln("[GEO] last update time %s", lastUpdate)
-		if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {
-			log.Infoln("[GEO] Database has not been updated for %v, update now", time.Duration(updateInterval)*time.Hour)
-			if err := UpdateGeoDatabases(); err != nil {
-				log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
-				return
-			}
-		}
-
-		for range ticker.C {
-			log.Infoln("[GEO] updating database every %d hours", updateInterval)
-			if err := UpdateGeoDatabases(); err != nil {
-				log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
-			}
-		}
-	}()
 }

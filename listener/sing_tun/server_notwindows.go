@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package sing_tun
 
@@ -9,3 +9,5 @@ import (
 func tunNew(options tun.Options) (tun.Tun, error) {
 	return tun.New(options)
 }
+
+func releaseDarwinTun() {}

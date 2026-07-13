@@ -59,13 +59,13 @@ func (t *TProxy) Listen(tunnel C.Tunnel) error {
 	for _, addr := range strings.Split(t.RawAddress(), ",") {
 		lTCP, err := tproxy.New(addr, tunnel, t.Additions()...)
 		if err != nil {
-			return err
+			return errors.Join(err, t.Close())
 		}
 		t.lTCP = append(t.lTCP, lTCP)
 		if t.udp {
 			lUDP, err := tproxy.NewUDP(addr, tunnel, t.Additions()...)
 			if err != nil {
-				return err
+				return errors.Join(err, t.Close())
 			}
 			t.lUDP = append(t.lUDP, lUDP)
 		}
@@ -77,13 +77,17 @@ func (t *TProxy) Listen(tunnel C.Tunnel) error {
 // Close implements constant.InboundListener
 func (t *TProxy) Close() error {
 	var errs []error
-	for _, l := range t.lTCP {
+	tcpListeners := t.lTCP
+	udpListeners := t.lUDP
+	t.lTCP = nil
+	t.lUDP = nil
+	for _, l := range tcpListeners {
 		err := l.Close()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("close tcp listener %s err: %w", l.Address(), err))
 		}
 	}
-	for _, l := range t.lUDP {
+	for _, l := range udpListeners {
 		err := l.Close()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("close udp listener %s err: %w", l.Address(), err))

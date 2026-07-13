@@ -1,10 +1,18 @@
 package hub
 
 import (
+	"errors"
+	"sync"
+
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/log"
+)
+
+var (
+	configMu     sync.Mutex
+	activeConfig *config.Config
 )
 
 type Option func(*config.Config)
@@ -40,16 +48,41 @@ func WithSecret(secret string) Option {
 }
 
 // ApplyConfig dispatch configure to all parts include ExternalController
-func ApplyConfig(cfg *config.Config) {
-	applyRoute(cfg)
-	executor.ApplyConfig(cfg, true)
+func ApplyConfig(cfg *config.Config) error {
+	configMu.Lock()
+	defer configMu.Unlock()
+
+	previous := activeConfig
+	if err := executor.ApplyConfig(cfg, true); err != nil {
+		return err
+	}
+	if err := applyRoute(cfg); err != nil {
+		return errors.Join(err, restoreConfigLocked(previous))
+	}
+	activeConfig = cfg
+	return nil
 }
 
-func applyRoute(cfg *config.Config) {
+func restoreConfigLocked(previous *config.Config) error {
+	if previous == nil {
+		activeConfig = nil
+		return errors.Join(route.StopServer(), executor.DiscardConfig())
+	}
+	executorErr := executor.ApplyConfig(previous, true)
+	routeErr := applyRoute(previous)
+	if executorErr == nil && routeErr == nil {
+		activeConfig = previous
+		return nil
+	}
+	activeConfig = nil
+	return errors.Join(executorErr, routeErr, route.StopServer(), executor.StopRuntime())
+}
+
+func applyRoute(cfg *config.Config) error {
 	if cfg.Controller.ExternalUI != "" {
 		route.SetUIPath(cfg.Controller.ExternalUI)
 	}
-	route.ReCreateServer(&route.Config{
+	return route.ReCreateServer(&route.Config{
 		Addr:           cfg.Controller.ExternalController,
 		TLSAddr:        cfg.Controller.ExternalControllerTLS,
 		UnixAddr:       cfg.Controller.ExternalControllerUnix,
@@ -88,6 +121,33 @@ func Parse(configBytes []byte, options ...Option) error {
 		option(cfg)
 	}
 
-	ApplyConfig(cfg)
+	return ApplyConfig(cfg)
+}
+
+func StartRuntime(cfg *config.Config) error {
+	configMu.Lock()
+	defer configMu.Unlock()
+	if err := executor.StartRuntime(cfg); err != nil {
+		return errors.Join(err, route.StopServer(), executor.StopRuntime())
+	}
+	if err := applyRoute(cfg); err != nil {
+		return errors.Join(err, executor.StopRuntime())
+	}
 	return nil
+}
+
+func StopRuntime() error {
+	configMu.Lock()
+	defer configMu.Unlock()
+	return errors.Join(route.StopServer(), executor.StopRuntime())
+}
+
+// DiscardConfig stops the runtime and removes the configuration snapshot used
+// for transactional rollback. Normal StopRuntime calls retain that snapshot.
+func DiscardConfig() error {
+	configMu.Lock()
+	defer configMu.Unlock()
+	err := errors.Join(route.StopServer(), executor.DiscardConfig())
+	activeConfig = nil
+	return err
 }

@@ -54,7 +54,7 @@ func (r *Redir) Listen(tunnel C.Tunnel) error {
 	for _, addr := range strings.Split(r.RawAddress(), ",") {
 		l, err := redir.New(addr, tunnel, r.Additions()...)
 		if err != nil {
-			return err
+			return errors.Join(err, r.Close())
 		}
 		r.l = append(r.l, l)
 	}
@@ -65,7 +65,9 @@ func (r *Redir) Listen(tunnel C.Tunnel) error {
 // Close implements constant.InboundListener
 func (r *Redir) Close() error {
 	var errs []error
-	for _, l := range r.l {
+	listeners := r.l
+	r.l = nil
+	for _, l := range listeners {
 		err := l.Close()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("close redir listener %s err: %w", l.Address(), err))

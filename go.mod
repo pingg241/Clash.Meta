@@ -1,5 +1,7 @@
 module github.com/metacubex/mihomo
 
+replace github.com/metacubex/smux => ./third_party/smux
+
 go 1.20
 
 require (

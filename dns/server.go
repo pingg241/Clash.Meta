@@ -2,7 +2,11 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"net"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/sockopt"
@@ -13,13 +17,15 @@ import (
 )
 
 var (
-	address string
-	server  = &Server{}
+	address  string
+	server   = &Server{}
+	serverMu sync.Mutex
 
 	dnsDefaultTTL uint32 = 600
 )
 
 type Server struct {
+	serviceMu sync.RWMutex
 	service   resolver.Service
 	tcpServer *D.Server
 	udpServer *D.Server
@@ -27,7 +33,16 @@ type Server struct {
 
 // ServeDNS implement D.Handler ServeDNS
 func (s *Server) ServeDNS(w D.ResponseWriter, r *D.Msg) {
-	msg, err := s.service.ServeMsg(context.Background(), r)
+	s.serviceMu.RLock()
+	service := s.service
+	s.serviceMu.RUnlock()
+	if service == nil {
+		m := new(D.Msg)
+		m.SetRcode(r, D.RcodeServerFailure)
+		_ = w.WriteMsg(m)
+		return
+	}
+	msg, err := service.ServeMsg(context.Background(), r)
 	if err != nil {
 		m := new(D.Msg)
 		m.SetRcode(r, D.RcodeServerFailure)
@@ -40,73 +55,99 @@ func (s *Server) ServeDNS(w D.ResponseWriter, r *D.Msg) {
 }
 
 func (s *Server) SetService(service resolver.Service) {
+	s.serviceMu.Lock()
+	defer s.serviceMu.Unlock()
 	s.service = service
 }
 
-func ReCreateServer(addr string, service resolver.Service) {
+func ReCreateServer(addr string, service resolver.Service) error {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+
 	if addr == address && service != nil {
 		server.SetService(service)
-		return
+		return nil
 	}
 
-	if server.tcpServer != nil {
-		_ = server.tcpServer.Shutdown()
-		server.tcpServer = nil
-	}
+	closeErr := closeServerLocked()
 
-	if server.udpServer != nil {
-		_ = server.udpServer.Shutdown()
-		server.udpServer = nil
-	}
-
-	server.service = nil
+	server.SetService(nil)
 	address = ""
 
 	if addr == "" || service == nil {
-		return
+		return closeErr
 	}
-
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("Start DNS server error: %s", err.Error())
-		}
-	}()
 
 	_, port, err := net.SplitHostPort(addr)
 	if port == "0" || port == "" || err != nil {
-		return
+		if err == nil {
+			err = errors.New("DNS listen port must be greater than zero")
+		}
+		return errors.Join(closeErr, err)
 	}
 
+	p, err := inbound.ListenPacket("udp", addr)
+	if err != nil {
+		return errors.Join(closeErr, err)
+	}
+	if err := sockopt.UDPReuseaddr(p); err != nil {
+		log.Warnln("Failed to Reuse UDP Address: %s", err)
+	}
+	l, err := inbound.Listen("tcp", addr)
+	if err != nil {
+		_ = p.Close()
+		return errors.Join(closeErr, err)
+	}
+
+	nextServer := &Server{service: service}
+	nextServer.udpServer = &D.Server{Addr: addr, PacketConn: p, Handler: nextServer}
+	nextServer.tcpServer = &D.Server{Addr: addr, Listener: l, Handler: nextServer}
+	server = nextServer
 	address = addr
-	server = &Server{service: service}
 
-	go func() {
-		p, err := inbound.ListenPacket("udp", addr)
-		if err != nil {
-			log.Errorln("Start DNS server(UDP) error: %s", err.Error())
-			return
+	log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
+	log.Infoln("DNS server(TCP) listening at: %s", l.Addr().String())
+	go func(s *D.Server) { _ = s.ActivateAndServe() }(nextServer.udpServer)
+	go func(s *D.Server) { _ = s.ActivateAndServe() }(nextServer.tcpServer)
+	return closeErr
+}
+
+func StopServer() error {
+	return ReCreateServer("", nil)
+}
+
+func closeServerLocked() error {
+	var errs []error
+	if server.tcpServer != nil {
+		errs = append(errs, shutdownServer(server.tcpServer))
+		server.tcpServer = nil
+	}
+	if server.udpServer != nil {
+		errs = append(errs, shutdownServer(server.udpServer))
+		server.udpServer = nil
+	}
+	server.SetService(nil)
+	address = ""
+	return errors.Join(errs...)
+
+}
+
+func shutdownServer(s *D.Server) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := s.ShutdownContext(ctx)
+	if err != nil && strings.Contains(err.Error(), "server not started") {
+		err = nil
+	}
+	if s.Listener != nil {
+		if closeErr := s.Listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			err = errors.Join(err, closeErr)
 		}
-
-		if err := sockopt.UDPReuseaddr(p); err != nil {
-			log.Warnln("Failed to Reuse UDP Address: %s", err)
+	}
+	if s.PacketConn != nil {
+		if closeErr := s.PacketConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			err = errors.Join(err, closeErr)
 		}
-
-		log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
-		server.udpServer = &D.Server{Addr: addr, PacketConn: p, Handler: server}
-		_ = server.udpServer.ActivateAndServe()
-	}()
-
-	go func() {
-		l, err := inbound.Listen("tcp", addr)
-		if err != nil {
-			log.Errorln("Start DNS server(TCP) error: %s", err.Error())
-			return
-		}
-
-		log.Infoln("DNS server(TCP) listening at: %s", l.Addr().String())
-		server.tcpServer = &D.Server{Addr: addr, Listener: l, Handler: server}
-		_ = server.tcpServer.ActivateAndServe()
-	}()
-
+	}
+	return err
 }

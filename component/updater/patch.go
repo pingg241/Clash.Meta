@@ -2,6 +2,9 @@ package updater
 
 import (
 	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/log"
@@ -17,37 +20,60 @@ func sendGeoUpdateStatus(geoType string, updating bool, skipped bool, updateErr 
 	}
 }
 
-var geoUpdateCancel context.CancelFunc
+var (
+	geoUpdateRegistration *geoUpdaterRegistration
+	geoUpdateMu           sync.Mutex
+	geoUpdateOpMu         sync.Mutex
+	geoUpdateGeneration   atomic.Uint64
+	geoUpdateStopTimeout  = 5 * time.Second
+	geoUpdateDuration     = func(interval int) time.Duration { return time.Duration(interval) * time.Hour }
+	geoUpdateTime         = getUpdateTime
+	geoUpdateDatabases    = updateGeoDatabasesWithContext
+)
 
-func RegisterGeoUpdaterWithCancel() {
-	if geoUpdateCancel != nil {
-		geoUpdateCancel()
+var ErrGeoUpdaterStopTimeout = errors.New("GEO updater stop timed out")
+
+type geoUpdaterRegistration struct {
+	cancel     context.CancelFunc
+	done       chan struct{}
+	generation uint64
+}
+
+func RegisterGeoUpdaterWithCancel() error {
+	geoUpdateOpMu.Lock()
+	defer geoUpdateOpMu.Unlock()
+	if err := cancelGeoUpdater(); err != nil {
+		return err
 	}
 
-	if updateInterval <= 0 {
-		log.Errorln("[GEO] Invalid update interval: %d", updateInterval)
-		return
+	interval := GeoUpdateInterval()
+	if interval <= 0 {
+		log.Errorln("[GEO] Invalid update interval: %d", interval)
+		return nil
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	geoUpdateCancel = cancel
+	registration := &geoUpdaterRegistration{cancel: cancel, done: make(chan struct{}), generation: geoUpdateGeneration.Add(1)}
+	geoUpdateMu.Lock()
+	geoUpdateRegistration = registration
+	geoUpdateMu.Unlock()
 
 	go func() {
-		ticker := time.NewTicker(time.Duration(updateInterval) * time.Hour)
+		defer close(registration.done)
+		updateDuration := geoUpdateDuration(interval)
+		ticker := time.NewTicker(updateDuration)
 		defer ticker.Stop()
 
-		lastUpdate, err := getUpdateTime()
+		lastUpdate, err := geoUpdateTime()
 		if err != nil {
 			log.Errorln("[GEO] Get GEO database update time error: %s", err.Error())
-			return
-		}
-
-		log.Infoln("[GEO] last update time %s", lastUpdate)
-		if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {
-			log.Infoln("[GEO] Database has not been updated for %v, update now", time.Duration(updateInterval)*time.Hour)
-			if err := UpdateGeoDatabases(); err != nil {
-				log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
-				return
+		} else {
+			log.Infoln("[GEO] last update time %s", lastUpdate)
+			if lastUpdate.Add(updateDuration).Before(time.Now()) {
+				log.Infoln("[GEO] Database has not been updated for %v, update now", updateDuration)
+				if err := geoUpdateDatabases(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
+				}
 			}
 		}
 
@@ -57,11 +83,42 @@ func RegisterGeoUpdaterWithCancel() {
 				log.Infoln("[GEO] Geo updater stopped")
 				return
 			case <-ticker.C:
-				log.Infoln("[GEO] updating database every %d hours", updateInterval)
-				if err := UpdateGeoDatabases(); err != nil {
+				log.Infoln("[GEO] updating database every %d hours", interval)
+				if err := geoUpdateDatabases(ctx); err != nil && !errors.Is(err, context.Canceled) {
 					log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
 				}
 			}
 		}
 	}()
+	return nil
+}
+
+func CancelGeoUpdater() error {
+	geoUpdateOpMu.Lock()
+	defer geoUpdateOpMu.Unlock()
+	return cancelGeoUpdater()
+
+}
+
+func cancelGeoUpdater() error {
+	geoUpdateMu.Lock()
+	registration := geoUpdateRegistration
+	geoUpdateMu.Unlock()
+	if registration == nil {
+		return nil
+	}
+	registration.cancel()
+	timer := time.NewTimer(geoUpdateStopTimeout)
+	defer timer.Stop()
+	select {
+	case <-registration.done:
+		geoUpdateMu.Lock()
+		if geoUpdateRegistration == registration {
+			geoUpdateRegistration = nil
+		}
+		geoUpdateMu.Unlock()
+		return nil
+	case <-timer.C:
+		return ErrGeoUpdaterStopTimeout
+	}
 }

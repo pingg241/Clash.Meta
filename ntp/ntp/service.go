@@ -2,6 +2,7 @@ package ntp
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 var globalSrv *Service
 var globalMu sync.Mutex
+var serviceStopTimeout = 5 * time.Second
 
 type Service struct {
 	server         M.Socksaddr
@@ -24,17 +26,23 @@ type Service struct {
 	ticker         *time.Ticker
 	ctx            context.Context
 	cancel         context.CancelFunc
+	done           chan struct{}
 	syncSystemTime bool
 }
 
-func ReCreateNTPService(server string, interval time.Duration, dialerProxy string, tunnel C.Tunnel, syncSystemTime bool) {
+func ReCreateNTPService(server string, interval time.Duration, dialerProxy string, tunnel C.Tunnel, syncSystemTime bool) error {
 	globalMu.Lock()
 	defer globalMu.Unlock()
+	var stopErr error
 	if globalSrv != nil {
-		globalSrv.Stop()
+		stopErr = globalSrv.Stop()
+		if stopErr != nil {
+			return stopErr
+		}
+		globalSrv = nil
 	}
 	if server == "" || interval <= 0 {
-		return
+		return stopErr
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var cDialer C.Dialer = dialer.NewDialer()
@@ -47,9 +55,21 @@ func ReCreateNTPService(server string, interval time.Duration, dialerProxy strin
 		ticker:         time.NewTicker(interval * time.Minute),
 		ctx:            ctx,
 		cancel:         cancel,
+		done:           make(chan struct{}),
 		syncSystemTime: syncSystemTime,
 	}
 	globalSrv.Start()
+	return stopErr
+}
+
+func StopNTPService() error {
+	return ReCreateNTPService("", 0, "", nil, false)
+}
+
+func IsRunning() bool {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	return globalSrv != nil
 }
 
 func (srv *Service) Start() {
@@ -57,9 +77,15 @@ func (srv *Service) Start() {
 	go srv.loopUpdate()
 }
 
-func (srv *Service) Stop() {
+func (srv *Service) Stop() error {
 	log.Infoln("NTP service stop")
 	srv.cancel()
+	select {
+	case <-srv.done:
+		return nil
+	case <-time.After(serviceStopTimeout):
+		return errors.New("NTP service stop timed out")
+	}
 }
 
 func (srv *Service) update() error {
@@ -96,6 +122,7 @@ func (srv *Service) update() error {
 }
 
 func (srv *Service) loopUpdate() {
+	defer close(srv.done)
 	defer mihomoNtp.SetOffset(0)
 	defer srv.ticker.Stop()
 	for {

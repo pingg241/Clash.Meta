@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -40,9 +41,13 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp/ntp"
 	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
-var mux sync.Mutex
+var (
+	mux          sync.Mutex
+	activeConfig *config.Config
+)
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -81,9 +86,20 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 }
 
 // ApplyConfig dispatch configure to all parts without ExternalController
-func ApplyConfig(cfg *config.Config, force bool) {
+func ApplyConfig(cfg *config.Config, force bool) error {
 	mux.Lock()
 	defer mux.Unlock()
+
+	previous := activeConfig
+	if err := applyConfigLocked(cfg, force); err != nil {
+		rollbackErr := restoreConfigLocked(previous, force)
+		return errors.Join(err, rollbackErr)
+	}
+	activeConfig = cfg
+	return nil
+}
+
+func applyConfigLocked(cfg *config.Config, force bool) error {
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
@@ -102,11 +118,17 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	updateNTP(cfg.NTP)
-	updateDNS(cfg.DNS, cfg.General.IPv6)
+	if err := updateNTP(cfg.NTP); err != nil {
+		return err
+	}
+	if err := updateDNS(cfg.DNS, cfg.General.IPv6); err != nil {
+		return err
+	}
 	//updateListeners(cfg.General, cfg.Listeners, force)
 	//updateTun(cfg.General) // tun should not care "force"
-	updateIPTables(cfg)
+	if err := updateIPTables(cfg); err != nil {
+		return err
+	}
 	updateTunnels(cfg.Tunnels)
 
 	tunnel.OnInnerLoading()
@@ -120,6 +142,38 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+	return nil
+}
+
+func restoreConfigLocked(previous *config.Config, force bool) error {
+	if previous == nil {
+		return discardConfigLocked()
+	}
+	if err := applyConfigLocked(previous, force); err != nil {
+		activeConfig = nil
+		return errors.Join(err, stopRuntimeLocked())
+	}
+	activeConfig = previous
+	return nil
+}
+
+// DiscardConfig removes a rejected configuration without changing the
+// stop/start contract, which intentionally retains the active configuration.
+func DiscardConfig() error {
+	mux.Lock()
+	defer mux.Unlock()
+	return discardConfigLocked()
+}
+
+func discardConfigLocked() error {
+	neutral, parseErr := config.ParseRawConfig(config.DefaultRawConfig())
+	var resetErr error
+	if parseErr == nil {
+		resetErr = applyConfigLocked(neutral, true)
+	}
+	stopErr := stopRuntimeLocked()
+	activeConfig = nil
+	return errors.Join(parseErr, resetErr, stopErr)
 }
 
 func initInnerTcp() {
@@ -183,10 +237,10 @@ func GetGeneral() *config.General {
 	return general
 }
 
-func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) {
+func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) error {
 	listener.PatchInboundListeners(listeners, tunnel.Tunnel, true)
 	if !force {
-		return
+		return nil
 	}
 
 	allowLan := general.AllowLan
@@ -199,12 +253,17 @@ func updateListeners(general *config.General, listeners map[string]C.InboundList
 	listener.SetBindAddress(bindAddress)
 	listener.ReCreateHTTP(general.Port, tunnel.Tunnel)
 	listener.ReCreateSocks(general.SocksPort, tunnel.Tunnel)
-	listener.ReCreateRedir(general.RedirPort, tunnel.Tunnel)
-	listener.ReCreateTProxy(general.TProxyPort, tunnel.Tunnel)
-	listener.ReCreateMixed(general.MixedPort, tunnel.Tunnel)
+	if err := errors.Join(
+		listener.ReCreateRedir(general.RedirPort, tunnel.Tunnel),
+		listener.ReCreateTProxy(general.TProxyPort, tunnel.Tunnel),
+		listener.ReCreateMixed(general.MixedPort, tunnel.Tunnel),
+	); err != nil {
+		return err
+	}
 	listener.ReCreateShadowSocks(general.ShadowSocksConfig, tunnel.Tunnel)
 	listener.ReCreateVmess(general.VmessConfig, tunnel.Tunnel)
 	listener.ReCreateTuic(general.TuicServer, tunnel.Tunnel)
+	return nil
 }
 
 func updateTun(general *config.General) {
@@ -212,38 +271,32 @@ func updateTun(general *config.General) {
 }
 
 func updateExperimental(c *config.Experimental) {
-	if c.QUICGoDisableGSO {
-		_ = os.Setenv("QUIC_GO_DISABLE_GSO", strconv.FormatBool(true))
-	}
-	if c.QUICGoDisableECN {
-		_ = os.Setenv("QUIC_GO_DISABLE_ECN", strconv.FormatBool(true))
-	}
+	_ = os.Setenv("QUIC_GO_DISABLE_GSO", strconv.FormatBool(c.QUICGoDisableGSO))
+	_ = os.Setenv("QUIC_GO_DISABLE_ECN", strconv.FormatBool(c.QUICGoDisableECN))
 	resolver.SetIP4PEnable(c.IP4PEnable)
 }
 
-func updateNTP(c *config.NTP) {
+func updateNTP(c *config.NTP) error {
 	if c.Enable {
-		ntp.ReCreateNTPService(
+		return ntp.ReCreateNTPService(
 			net.JoinHostPort(c.Server, strconv.Itoa(c.Port)),
 			time.Duration(c.Interval),
 			c.DialerProxy,
 			tunnel.Tunnel,
 			c.WriteToSystem,
 		)
-	} else {
-		ntp.ReCreateNTPService("", 0, "", nil, false)
 	}
+	return ntp.StopNTPService()
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool) {
+func updateDNS(c *config.DNS, generalIPv6 bool) error {
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
-		dns.ReCreateServer("", nil)
-		return
+		return dns.ReCreateServer("", nil)
 	}
 
 	ipv6 := c.IPv6 && generalIPv6
@@ -297,7 +350,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		resolver.DirectHostResolver = r.Resolver
 	}
 
-	dns.ReCreateServer(c.Listen, s)
+	return dns.ReCreateServer(c.Listen, s)
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
@@ -467,25 +520,16 @@ func patchSelectGroup(proxies map[string]C.Proxy) {
 	}
 }
 
-func updateIPTables(cfg *config.Config) {
+func updateIPTables(cfg *config.Config) error {
 	tproxy.CleanupTProxyIPTables()
 
 	iptables := cfg.IPTables
 	if runtime.GOOS != "linux" || !iptables.Enable {
-		return
+		return nil
 	}
 
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("[IPTABLES] setting iptables failed: %s", err.Error())
-			os.Exit(2)
-		}
-	}()
-
 	if cfg.General.Tun.Enable {
-		err = fmt.Errorf("when tun is enabled, iptables cannot be set automatically")
-		return
+		return fmt.Errorf("when tun is enabled, iptables cannot be set automatically")
 	}
 
 	var (
@@ -496,23 +540,21 @@ func updateIPTables(cfg *config.Config) {
 		DnsRedirect      = iptables.DnsRedirect
 
 		dnsPort netip.AddrPort
+		err     error
 	)
 
 	if tProxyPort == 0 {
-		err = fmt.Errorf("tproxy-port must be greater than zero")
-		return
+		return fmt.Errorf("tproxy-port must be greater than zero")
 	}
 
 	if DnsRedirect {
 		if !dnsCfg.Enable {
-			err = fmt.Errorf("DNS server must be enable")
-			return
+			return fmt.Errorf("DNS server must be enable")
 		}
 
 		dnsPort, err = netip.ParseAddrPort(dnsCfg.Listen)
 		if err != nil {
-			err = fmt.Errorf("DNS server must be correct")
-			return
+			return fmt.Errorf("DNS server must be correct: %w", err)
 		}
 	}
 
@@ -524,15 +566,70 @@ func updateIPTables(cfg *config.Config) {
 
 	err = tproxy.SetTProxyIPTables(inboundInterface, bypass, uint16(tProxyPort), DnsRedirect, dnsPort.Port())
 	if err != nil {
-		return
+		return err
 	}
 
 	log.Infoln("[IPTABLES] Setting iptables completed")
+	return nil
+}
+
+// StartRuntime restores runtime-owned services without rebuilding providers or
+// proxy selection state.
+func StartRuntime(cfg *config.Config) error {
+	mux.Lock()
+	defer mux.Unlock()
+
+	if err := updateNTP(cfg.NTP); err != nil {
+		return err
+	}
+	if cfg.DNS.Enable {
+		if resolver.DefaultService == nil {
+			return errors.New("DNS resolver is not configured")
+		}
+		if err := dns.ReCreateServer(cfg.DNS.Listen, resolver.DefaultService); err != nil {
+			return err
+		}
+	}
+	if err := updateIPTables(cfg); err != nil {
+		return err
+	}
+	updateTunnels(cfg.Tunnels)
+	if cfg.General.GeoAutoUpdate {
+		if err := updater.RegisterGeoUpdaterWithCancel(); err != nil {
+			return err
+		}
+	}
+	tunnel.OnRunning()
+	resolver.ResetConnection()
+	return nil
+}
+
+// StopRuntime releases reversible runtime resources. Parsed configuration,
+// providers and selections remain available for a later StartRuntime call.
+func StopRuntime() error {
+	mux.Lock()
+	defer mux.Unlock()
+	return stopRuntimeLocked()
+}
+
+func stopRuntimeLocked() error {
+	tunnel.OnSuspend()
+	var errs []error
+	errs = append(errs, updater.CancelGeoUpdater())
+	errs = append(errs, ntp.StopNTPService())
+	errs = append(errs, dns.StopServer())
+	errs = append(errs, listener.StopListener())
+	statistic.DefaultManager.Range(func(tracker statistic.Tracker) bool {
+		errs = append(errs, tracker.Close())
+		return true
+	})
+	tproxy.CleanupTProxyIPTables()
+	resolver.ResetConnection()
+	return errors.Join(errs...)
 }
 
 func Shutdown() {
-	listener.Cleanup()
-	tproxy.CleanupTProxyIPTables()
+	_ = StopRuntime()
 	resolver.StoreFakePoolState()
 
 	log.Warnln("Mihomo shutting down")

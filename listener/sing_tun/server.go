@@ -661,7 +661,7 @@ func (l *Listener) Close() error {
 	if l.cDialerInterfaceFinder != nil {
 		dialer.DefaultInterfaceFinder.CompareAndSwap(l.cDialerInterfaceFinder, nil)
 	}
-	return common.Close(
+	err := common.Close(
 		l.ruleUpdateCallbackCloser,
 		l.tunStack,
 		l.tunIf,
@@ -670,6 +670,8 @@ func (l *Listener) Close() error {
 		l.networkUpdateMonitor,
 		l.packageManager,
 	)
+	releaseDarwinTun()
+	return err
 }
 
 func (l *Listener) Config() LC.Tun {

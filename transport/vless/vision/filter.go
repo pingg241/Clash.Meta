@@ -28,6 +28,32 @@ const (
 )
 
 func (vc *Conn) FilterTLS(buffer []byte) (index int) {
+	index, _ = vc.filterTLS(buffer)
+	return index
+}
+
+type filterSnapshot struct {
+	packetsToFilter int
+	isTLS           bool
+	isTLS12orAbove  bool
+	enableXTLS      bool
+}
+
+func (vc *Conn) filterTLS(buffer []byte) (index int, snapshot filterSnapshot) {
+	vc.filterMu.Lock()
+	defer vc.filterMu.Unlock()
+
+	index = vc.filterTLSLocked(buffer)
+	snapshot = filterSnapshot{
+		packetsToFilter: vc.packetsToFilter,
+		isTLS:           vc.isTLS,
+		isTLS12orAbove:  vc.isTLS12orAbove,
+		enableXTLS:      vc.enableXTLS,
+	}
+	return index, snapshot
+}
+
+func (vc *Conn) filterTLSLocked(buffer []byte) (index int) {
 	if vc.packetsToFilter <= 0 {
 		return 0
 	}
@@ -78,16 +104,16 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
 			}
 			log.Debugln("XTLS Vision found TLS 1.3, packetLength=%d， CipherSuite=%s", lenP, cs)
 			vc.packetsToFilter = 0
-			return
+			return index
 		} else if vc.remainingServerHello <= 0 {
 			log.Debugln("XTLS Vision found TLS 1.2, packetLength=%d", lenP)
 			vc.packetsToFilter = 0
-			return
+			return index
 		}
 		log.Debugln("XTLS Vision found inconclusive server hello, packetLength=%d, remainingServerHelloBytes=%d", lenP, vc.remainingServerHello)
 	}
 	if vc.packetsToFilter <= 0 {
 		log.Debugln("XTLS Vision stop filtering")
 	}
-	return
+	return index
 }
