@@ -28,6 +28,11 @@ const (
 	ReservedName = "default"
 )
 
+// OnProxyProviderUpdated is invoked after a proxy provider's node list changes
+// (fetch / side-load). FlClash wires this to tunnel.RefreshAllProxies to keep
+// the merged proxy map COW cache coherent without importing tunnel here.
+var OnProxyProviderUpdated func()
+
 type ProxySchema struct {
 	Proxies []map[string]any `yaml:"proxies"`
 }
@@ -102,12 +107,16 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.mutex.Lock()
-	defer bp.mutex.Unlock()
 	bp.proxies = proxies
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)
-	if bp.healthCheck.auto() {
+	autoHC := bp.healthCheck.auto()
+	bp.mutex.Unlock()
+	if autoHC {
 		go bp.healthCheck.check()
+	}
+	if OnProxyProviderUpdated != nil {
+		OnProxyProviderUpdated()
 	}
 }
 

@@ -18,10 +18,11 @@ type packetSender struct {
 	cancel context.CancelFunc
 	ch     chan C.PacketAdapter
 
-	// destination NAT mapping
-	originToTarget map[string]netip.Addr
-	targetToOrigin map[netip.Addr]netip.Addr
-	mappingMutex   sync.RWMutex
+	// destination NAT mapping — prefer netip.Addr keys to avoid per-packet string allocs
+	originIPToTarget   map[netip.Addr]netip.Addr
+	originHostToTarget map[string]netip.Addr
+	targetToOrigin     map[netip.Addr]netip.Addr
+	mappingMutex       sync.RWMutex
 }
 
 // newPacketSender return a chan based C.PacketSender
@@ -34,23 +35,41 @@ func newPacketSender() C.PacketSender {
 		cancel: cancel,
 		ch:     ch,
 
-		originToTarget: make(map[string]netip.Addr),
-		targetToOrigin: make(map[netip.Addr]netip.Addr),
+		originIPToTarget:   make(map[netip.Addr]netip.Addr),
+		originHostToTarget: make(map[string]netip.Addr),
+		targetToOrigin:     make(map[netip.Addr]netip.Addr),
 	}
 }
 
 func (s *packetSender) AddMapping(originMetadata *C.Metadata, metadata *C.Metadata) {
 	s.mappingMutex.Lock()
 	defer s.mappingMutex.Unlock()
-	originKey := originMetadata.String()
 	originAddr := originMetadata.DstIP
 	targetAddr := metadata.DstIP
-	if addr := s.originToTarget[originKey]; !addr.IsValid() { // overwrite only if the record is illegal
-		s.originToTarget[originKey] = targetAddr
+	if originMetadata.DstIP.IsValid() {
+		if addr, ok := s.originIPToTarget[originAddr]; !ok || !addr.IsValid() {
+			s.originIPToTarget[originAddr] = targetAddr
+		}
+	} else if originMetadata.Host != "" {
+		if addr, ok := s.originHostToTarget[originMetadata.Host]; !ok || !addr.IsValid() {
+			s.originHostToTarget[originMetadata.Host] = targetAddr
+		}
 	}
-	if addr := s.targetToOrigin[targetAddr]; !addr.IsValid() { // overwrite only if the record is illegal
+	if addr, ok := s.targetToOrigin[targetAddr]; !ok || !addr.IsValid() {
 		s.targetToOrigin[targetAddr] = originAddr
 	}
+}
+
+func (s *packetSender) lookupOriginTarget(metadata *C.Metadata) netip.Addr {
+	s.mappingMutex.RLock()
+	defer s.mappingMutex.RUnlock()
+	if metadata.DstIP.IsValid() {
+		return s.originIPToTarget[metadata.DstIP]
+	}
+	if metadata.Host != "" {
+		return s.originHostToTarget[metadata.Host]
+	}
+	return netip.Addr{}
 }
 
 func (s *packetSender) RestoreReadFrom(addr netip.Addr) netip.Addr {
@@ -68,11 +87,7 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 
 	var addr *net.UDPAddr
 
-	s.mappingMutex.RLock()
-	targetAddr := s.originToTarget[metadata.String()]
-	s.mappingMutex.RUnlock()
-
-	if targetAddr.IsValid() {
+	if targetAddr := s.lookupOriginTarget(metadata); targetAddr.IsValid() {
 		addr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(targetAddr, metadata.DstPort))
 	}
 
@@ -83,8 +98,7 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 		_ = preHandleMetadata(metadata) // error was pre-checked
 		metadata = metadata.Pure()
 		if metadata.Host != "" {
-			// TODO: ResolveUDP may take a long time to block the Process loop
-			//       but we want keep sequence sending so can't open a new goroutine
+			// ResolveUDP may block the Process loop; keep sequential send order.
 			if err := pc.ResolveUDP(s.ctx, metadata); err != nil {
 				log.Warnln("[UDP] Resolve Ip error: %s", err)
 				return

@@ -41,6 +41,7 @@ type Manager struct {
 	proxyDownloadTotal atomic.Int64
 	pid                int32
 	memory             uint64
+	memoryAt           int64 // unix second of last RSS sample
 }
 
 func (m *Manager) Join(c Tracker) {
@@ -67,8 +68,10 @@ func (m *Manager) Range(f func(c Tracker) bool) {
 	})
 }
 
-func (m *Manager) PushUploaded(lastChain string, size int64) {
-	if lastChain != "DIRECT" {
+// PushUploaded increments upload counters. isProxy skips the DIRECT path
+// (avoids per-packet string compares on the data path).
+func (m *Manager) PushUploaded(isProxy bool, size int64) {
+	if isProxy {
 		m.proxyUploadTemp.Add(size)
 		m.proxyUploadTotal.Add(size)
 	}
@@ -76,8 +79,9 @@ func (m *Manager) PushUploaded(lastChain string, size int64) {
 	m.uploadTotal.Add(size)
 }
 
-func (m *Manager) PushDownloaded(lastChain string, size int64) {
-	if lastChain != "DIRECT" {
+// PushDownloaded increments download counters. See PushUploaded.
+func (m *Manager) PushDownloaded(isProxy bool, size int64) {
+	if isProxy {
 		m.proxyDownloadTemp.Add(size)
 		m.proxyDownloadTotal.Add(size)
 	}
@@ -94,12 +98,18 @@ func (m *Manager) Total() (up, down int64) {
 }
 
 func (m *Manager) Memory() uint64 {
-	m.updateMemory()
+	// RSS sampling is relatively expensive; cache for ~1s (matches UI poll).
+	now := time.Now().Unix()
+	if now != m.memoryAt {
+		m.updateMemory()
+		m.memoryAt = now
+	}
 	return m.memory
 }
 
 func (m *Manager) Snapshot() *Snapshot {
-	var connections []*TrackerInfo
+	// Pre-size to avoid slice growth while ranging live connections.
+	connections := make([]*TrackerInfo, 0, m.connections.Size())
 	m.Range(func(c Tracker) bool {
 		connections = append(connections, c.Info())
 		return true
@@ -134,11 +144,11 @@ func (m *Manager) ResetStatistic() {
 	m.proxyDownloadTemp.Store(0)
 	m.proxyDownloadBlip.Store(0)
 	m.proxyDownloadTotal.Store(0)
-
 }
 
 func (m *Manager) handle() {
 	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 
 	for range ticker.C {
 		m.uploadBlip.Store(m.uploadTemp.Swap(0))

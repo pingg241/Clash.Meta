@@ -314,9 +314,16 @@ func preHandleMetadata(metadata *C.Metadata) error {
 }
 
 func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
+	// One RLock snapshot for proxies + rules so match never holds configMux
+	// across DNS / process lookups (which can be tens of ms).
+	configMux.RLock()
+	proxyMap := proxies
+	ruleList := getRules(metadata)
+	configMux.RUnlock()
+
 	if metadata.SpecialProxy != "" {
 		var exist bool
-		proxy, exist = proxies[metadata.SpecialProxy]
+		proxy, exist = proxyMap[metadata.SpecialProxy]
 		if !exist {
 			err = fmt.Errorf("proxy %s not found", metadata.SpecialProxy)
 		}
@@ -376,7 +383,7 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 			}
 		},
 		CheckPassRule: func(adapterName string) bool {
-			adapter, ok := proxies[adapterName]
+			adapter, ok := proxyMap[adapterName]
 			if !ok {
 				return false
 			}
@@ -399,12 +406,12 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 
 	switch mode {
 	case Direct:
-		proxy = proxies["DIRECT"]
+		proxy = proxyMap["DIRECT"]
 	case Global:
-		proxy = proxies["GLOBAL"]
+		proxy = proxyMap["GLOBAL"]
 	// Rule
 	default:
-		proxy, rule, err = match(metadata, helper)
+		proxy, rule, err = match(metadata, helper, proxyMap, ruleList)
 	}
 	return
 }
@@ -623,48 +630,62 @@ func handleTCPConn(connCtx C.ConnContext) {
 	handleSocket(conn, remoteConn)
 }
 
+func networkLabel(nw C.NetWork) string {
+	switch nw {
+	case C.TCP:
+		return "TCP"
+	case C.UDP:
+		return "UDP"
+	default:
+		return strings.ToUpper(nw.String())
+	}
+}
+
 func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {
 	if rule == nil {
-		log.Warnln("[%s] dial %s %s --> %s error: %s", strings.ToUpper(metadata.NetWork.String()), proxy.Name(), metadata.SourceDetail(), metadata.RemoteAddress(), err.Error())
+		log.Warnln("[%s] dial %s %s --> %s error: %s", networkLabel(metadata.NetWork), proxy.Name(), metadata.SourceDetail(), metadata.RemoteAddress(), err.Error())
 	} else {
-		log.Warnln("[%s] dial %s (match %s/%s) %s --> %s error: %s", strings.ToUpper(metadata.NetWork.String()), proxy.Name(), rule.RuleType().String(), rule.Payload(), metadata.SourceDetail(), metadata.RemoteAddress(), err.Error())
+		log.Warnln("[%s] dial %s (match %s/%s) %s --> %s error: %s", networkLabel(metadata.NetWork), proxy.Name(), rule.RuleType().String(), rule.Payload(), metadata.SourceDetail(), metadata.RemoteAddress(), err.Error())
 	}
 }
 
 func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+	// Infoln already level-gates; still avoid building chain strings when silent.
+	if log.Level() > log.INFO {
+		return
+	}
+	nw := networkLabel(metadata.NetWork)
 	switch {
 	case metadata.SpecialProxy != "":
-		log.Infoln("[%s] %s --> %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
+		log.Infoln("[%s] %s --> %s using %s", nw, metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
 	case rule != nil:
 		if rule.Payload() != "" {
-			log.Infoln("[%s] %s --> %s match %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), fmt.Sprintf("%s(%s)", rule.RuleType().String(), rule.Payload()), remoteConn.Chains().String())
+			log.Infoln("[%s] %s --> %s match %s(%s) using %s", nw, metadata.SourceDetail(), metadata.RemoteAddress(), rule.RuleType().String(), rule.Payload(), remoteConn.Chains().String())
 		} else {
-			log.Infoln("[%s] %s --> %s match %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), rule.RuleType().String(), remoteConn.Chains().String())
+			log.Infoln("[%s] %s --> %s match %s using %s", nw, metadata.SourceDetail(), metadata.RemoteAddress(), rule.RuleType().String(), remoteConn.Chains().String())
 		}
 	case mode == Global:
-		log.Infoln("[%s] %s --> %s using GLOBAL", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+		log.Infoln("[%s] %s --> %s using GLOBAL", nw, metadata.SourceDetail(), metadata.RemoteAddress())
 	case mode == Direct:
-		log.Infoln("[%s] %s --> %s using DIRECT", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+		log.Infoln("[%s] %s --> %s using DIRECT", nw, metadata.SourceDetail(), metadata.RemoteAddress())
 	default:
-		log.Infoln("[%s] %s --> %s doesn't match any rule using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
+		log.Infoln("[%s] %s --> %s doesn't match any rule using %s", nw, metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
 	}
 }
 
-func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
-	configMux.RLock()
-	defer configMux.RUnlock()
-
-	for _, rule := range getRules(metadata) {
+func match(metadata *C.Metadata, helper C.RuleMatchHelper, proxyMap map[string]C.Proxy, ruleList []C.Rule) (C.Proxy, C.Rule, error) {
+	// ruleList / proxyMap are snapshots from resolveMetadata (no lock held here).
+	for _, rule := range ruleList {
 		if matched, ada := rule.Match(metadata, helper); matched {
-			adapter, ok := proxies[ada]
+			adapter, ok := proxyMap[ada]
 			if !ok {
 				continue
 			}
 
 			// parse multi-layer nesting
 			passed := false
-			for adapter := adapter; adapter != nil; adapter = adapter.Unwrap(metadata, false) {
-				if adapter.Type() == C.Pass {
+			for a := adapter; a != nil; a = a.Unwrap(metadata, false) {
+				if a.Type() == C.Pass {
 					passed = true
 					break
 				}
@@ -683,17 +704,20 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 		}
 	}
 
-	return proxies["DIRECT"], nil, nil
+	if direct, ok := proxyMap["DIRECT"]; ok {
+		return direct, nil, nil
+	}
+	return nil, nil, errors.New("DIRECT proxy not found")
 }
 
 func getRules(metadata *C.Metadata) []C.Rule {
-	if sr, ok := subRules[metadata.SpecialRules]; ok {
-		log.Debugln("[Rule] use %s rules", metadata.SpecialRules)
-		return sr
-	} else {
-		log.Debugln("[Rule] use default rules")
-		return rules
+	// Caller must hold configMux (or use a snapshot). Avoid debug spam on hot path.
+	if metadata.SpecialRules != "" {
+		if sr, ok := subRules[metadata.SpecialRules]; ok {
+			return sr
+		}
 	}
+	return rules
 }
 
 func shouldStopRetry(err error) bool {
@@ -712,9 +736,13 @@ func shouldStopRetry(err error) bool {
 	return false
 }
 
+// maxDialRetries bounds outbound dial attempts. 10 was excessive for latency
+// under bad networks and amplified load on the proxy side.
+const maxDialRetries = 3
+
 func retry[T any](ctx context.Context, ft func(context.Context) (T, error), fe func(err error)) (t T, err error) {
 	s := slowdown.New()
-	for i := 0; i < 10; i++ {
+	for i := 0; i < maxDialRetries; i++ {
 		t, err = ft(ctx)
 		if err != nil {
 			if fe != nil {
@@ -725,12 +753,10 @@ func retry[T any](ctx context.Context, ft func(context.Context) (T, error), fe f
 			}
 			if s.Wait(ctx) == nil {
 				continue
-			} else {
-				return
 			}
-		} else {
-			break
+			return
 		}
+		return
 	}
 	return
 }

@@ -1,43 +1,62 @@
 package tunnel
 
 import (
+	"sync/atomic"
+
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
 
-var (
-	allProxies = make(map[string]C.Proxy)
-)
+// allProxiesAtomic holds a COW map of static + provider proxies.
+// Readers get a stable snapshot without rebuilding on every call.
+var allProxiesAtomic atomic.Value // map[string]C.Proxy
 
+func init() {
+	allProxiesAtomic.Store(make(map[string]C.Proxy))
+}
+
+// AllProxies returns the merged proxy map (static config + providers).
+// The returned map must be treated as read-only.
 func AllProxies() map[string]C.Proxy {
+	if v := allProxiesAtomic.Load(); v != nil {
+		return v.(map[string]C.Proxy)
+	}
 	return proxiesWithProviders()
 }
 
-// UpdateAllProxies The provider requires runtime sync
+// UpdateAllProxies rebuilds the merged proxy map after a full config apply.
 func UpdateAllProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
-	var allProxiesTemp = make(map[string]C.Proxy)
+	allProxiesAtomic.Store(mergeProxies(proxies, providers))
+}
+
+// RefreshAllProxies rebuilds the cache from the live Proxies()/Providers() maps.
+// Call after a proxy-provider hot update so UI/API see new nodes without full reload.
+func RefreshAllProxies() {
+	configMux.RLock()
+	p, pd := proxies, providers
+	configMux.RUnlock()
+	UpdateAllProxies(p, pd)
+}
+
+func mergeProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) map[string]C.Proxy {
+	// Pre-size from static map; providers usually dominate count.
+	size := len(proxies)
+	for _, p := range providers {
+		size += len(p.Proxies())
+	}
+	ap := make(map[string]C.Proxy, size)
 	for name, proxy := range proxies {
-		allProxiesTemp[name] = proxy
+		ap[name] = proxy
 	}
 	for _, p := range providers {
 		for _, proxy := range p.Proxies() {
-			name := proxy.Name()
-			allProxiesTemp[name] = proxy
-		}
-	}
-	allProxies = allProxiesTemp
-}
-
-func proxiesWithProviders() map[string]C.Proxy {
-	ap := make(map[string]C.Proxy)
-	for name, proxy := range Proxies() {
-		ap[name] = proxy
-	}
-	for _, p := range Providers() {
-		for _, proxy := range p.Proxies() {
-			name := proxy.Name()
-			ap[name] = proxy
+			ap[proxy.Name()] = proxy
 		}
 	}
 	return ap
+}
+
+// proxiesWithProviders is the uncached rebuild path (fallback / tests).
+func proxiesWithProviders() map[string]C.Proxy {
+	return mergeProxies(Proxies(), Providers())
 }

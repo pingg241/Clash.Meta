@@ -50,6 +50,11 @@ type Resolver struct {
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	// Prefer A; only race AAAA when dual-stack is enabled.
+	if r == nil || !r.ipv6 {
+		return r.lookupIP(ctx, host, D.TypeA)
+	}
+
 	ch := make(chan []netip.Addr, 1)
 	go func() {
 		defer close(ch)
@@ -74,6 +79,11 @@ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []
 }
 
 func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	// Skip AAAA entirely when IPv6 is disabled — saves a DNS query + goroutine per resolve.
+	if r == nil || !r.ipv6 {
+		return r.lookupIP(ctx, host, D.TypeA)
+	}
+
 	ch := make(chan []netip.Addr, 1)
 	go func() {
 		defer close(ch)
@@ -81,17 +91,15 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 		if err != nil {
 			return
 		}
-
 		ch <- ip
 	}()
 
 	ips, err = r.lookupIP(ctx, host, D.TypeA)
-	var waitIPv6 *time.Timer
-	if r != nil && r.ipv6Timeout > 0 {
-		waitIPv6 = time.NewTimer(r.ipv6Timeout)
-	} else {
-		waitIPv6 = time.NewTimer(100 * time.Millisecond)
+	ipv6Wait := 100 * time.Millisecond
+	if r.ipv6Timeout > 0 {
+		ipv6Wait = r.ipv6Timeout
 	}
+	waitIPv6 := time.NewTimer(ipv6Wait)
 	defer waitIPv6.Stop()
 	select {
 	case ipv6s, open := <-ch:
@@ -164,10 +172,12 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	}()
 
 	q := m.Question[0]
-	domain := msgToDomain(m)
 	msg, expireTime, hit := getMsgFromCache(r.cache, q)
 	if hit {
-		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+		// Avoid expensive stringification on the hot cache-hit path unless debug is on.
+		if log.Level() <= log.DEBUG {
+			log.Debugln("[DNS] cache hit %s --> %s, expire at %s", msgToDomain(m), msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+		}
 		now := time.Now()
 		if expireTime.Before(now) {
 			setMsgTTL(msg, uint32(1)) // Continue fetch

@@ -220,7 +220,8 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 	fallbackTicker := time.NewTicker(dualStackFallbackTimeout)
 	defer fallbackTicker.Stop()
 
-	results := make(chan dialResult)
+	// Buffered so a completed racer never blocks on a slow consumer.
+	results := make(chan dialResult, 2)
 	returned := make(chan struct{})
 	defer close(returned)
 
@@ -291,6 +292,10 @@ loop:
 	return nil, errors.Join(errs...)
 }
 
+// maxParallelDialIPs caps concurrent happy-eyeballs racers. Racing every A/AAAA
+// record can open dozens of sockets and thrash under large DNS answers.
+const maxParallelDialIPs = 3
+
 func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
 	if len(ips) == 0 {
 		return nil, ErrorNoIpAddress
@@ -298,7 +303,10 @@ func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, 
 	if len(ips) == 1 {
 		return dialContext(ctx, network, ips[0], port, opt)
 	}
-	results := make(chan dialResult)
+	if len(ips) > maxParallelDialIPs {
+		ips = ips[:maxParallelDialIPs]
+	}
+	results := make(chan dialResult, len(ips))
 	returned := make(chan struct{})
 	defer close(returned)
 	racer := func(ctx context.Context, ip netip.Addr) {
@@ -336,6 +344,10 @@ func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, 
 func serialDialContext(ctx context.Context, network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
 	if len(ips) == 0 {
 		return nil, ErrorNoIpAddress
+	}
+	// Cap serial attempts similarly to parallel to bound worst-case dial latency.
+	if len(ips) > maxParallelDialIPs {
+		ips = ips[:maxParallelDialIPs]
 	}
 	var errs []error
 	for _, ip := range ips {

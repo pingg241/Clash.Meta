@@ -3,6 +3,7 @@ package log
 import (
 	"fmt"
 	"os"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/observable"
 
@@ -10,12 +11,15 @@ import (
 )
 
 var (
-	logCh  = make(chan Event)
+	// Buffered so a slow subscriber never stalls the data path.
+	logCh  = make(chan Event, 1024)
 	source = observable.NewObservable[Event](logCh)
-	level  = INFO
+	// levelAtomic holds LogLevel; use atomic for lock-free Level()/SetLevel().
+	levelAtomic atomic.Int32
 )
 
 func init() {
+	levelAtomic.Store(int32(INFO))
 	log.SetOutput(os.Stdout)
 	log.SetLevel(log.DebugLevel)
 	log.SetFormatter(&log.TextFormatter{
@@ -34,28 +38,35 @@ func (e *Event) Type() string {
 	return e.LogLevel.String()
 }
 
-func Infoln(format string, v ...any) {
-	event := newLog(INFO, format, v...)
-	logCh <- event
+// emit formats and dispatches a log event only when the level is enabled.
+// Channel send is non-blocking so hot paths never wait on UI/log consumers.
+func emit(lv LogLevel, format string, v ...any) {
+	if lv < Level() {
+		return
+	}
+	event := newLog(lv, format, v...)
+	select {
+	case logCh <- event:
+	default:
+		// drop when the ring is full — prefer proxy throughput over perfect logs
+	}
 	print(event)
+}
+
+func Infoln(format string, v ...any) {
+	emit(INFO, format, v...)
 }
 
 func Warnln(format string, v ...any) {
-	event := newLog(WARNING, format, v...)
-	logCh <- event
-	print(event)
+	emit(WARNING, format, v...)
 }
 
 func Errorln(format string, v ...any) {
-	event := newLog(ERROR, format, v...)
-	logCh <- event
-	print(event)
+	emit(ERROR, format, v...)
 }
 
 func Debugln(format string, v ...any) {
-	event := newLog(DEBUG, format, v...)
-	logCh <- event
-	print(event)
+	emit(DEBUG, format, v...)
 }
 
 func Fatalln(format string, v ...any) {
@@ -72,15 +83,15 @@ func UnSubscribe(sub observable.Subscription[Event]) {
 }
 
 func Level() LogLevel {
-	return level
+	return LogLevel(levelAtomic.Load())
 }
 
 func SetLevel(newLevel LogLevel) {
-	level = newLevel
+	levelAtomic.Store(int32(newLevel))
 }
 
 func print(data Event) {
-	if data.LogLevel < level {
+	if data.LogLevel < Level() {
 		return
 	}
 
