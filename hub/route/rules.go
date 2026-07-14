@@ -76,7 +76,12 @@ func getRules(w http.ResponseWriter, r *http.Request) {
 func disableRules(w http.ResponseWriter, r *http.Request) {
 	// key: rule index, value: disabled
 	var payload map[int]bool
-	if err := render.DecodeJSON(r.Body, &payload); err != nil {
+	if err, tooLarge := decodeJSONBody(r, &payload, maxControlBody); err != nil {
+		if tooLarge {
+			render.Status(r, http.StatusRequestEntityTooLarge)
+			render.JSON(w, r, newError("payload exceeds 1MB limit"))
+			return
+		}
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return

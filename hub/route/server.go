@@ -44,6 +44,23 @@ var (
 	embedMode = false
 )
 
+const (
+	controllerReadHeaderTimeout = 10 * time.Second
+	controllerReadTimeout       = 30 * time.Second
+	controllerIdleTimeout       = 90 * time.Second
+	controllerMaxHeaderBytes    = 64 << 10
+)
+
+func newControllerServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: controllerReadHeaderTimeout,
+		ReadTimeout:       controllerReadTimeout,
+		IdleTimeout:       controllerIdleTimeout,
+		MaxHeaderBytes:    controllerMaxHeaderBytes,
+	}
+}
+
 func SetEmbedMode(embed bool) {
 	embedMode = embed
 }
@@ -214,9 +231,7 @@ func start(cfg *Config) error {
 		}
 		log.Infoln("RESTful API listening at: %s", l.Addr().String())
 
-		server := &http.Server{
-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
-		}
+		server := newControllerServer(router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors))
 		httpServer = server
 		go func() { _ = server.Serve(l) }()
 	}
@@ -264,9 +279,7 @@ func startTLS(cfg *Config) error {
 				return fmt.Errorf("external controller ECH key: %w", err)
 			}
 		}
-		server := &http.Server{
-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
-		}
+		server := newControllerServer(router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors))
 		tlsServer = server
 		go func() { _ = server.Serve(tls.NewListener(l, tlsConfig)) }()
 	}
@@ -304,9 +317,7 @@ func startUnix(cfg *Config) error {
 		}
 		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
 
-		server := &http.Server{
-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
-		}
+		server := newControllerServer(router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors))
 		unixServer = server
 		go func() { _ = server.Serve(l) }()
 	}
@@ -326,9 +337,7 @@ func startPipe(cfg *Config) error {
 		}
 		log.Infoln("RESTful API pipe listening at: %s", l.Addr().String())
 
-		server := &http.Server{
-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
-		}
+		server := newControllerServer(router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors))
 		pipeServer = server
 		go func() { _ = server.Serve(l) }()
 	}
@@ -384,6 +393,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		defer wsConn.Close()
 	}
 
 	if wsConn == nil {
@@ -409,12 +419,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
-		if wsConn == nil {
-			_, err = w.Write(buf.Bytes())
-			w.(http.Flusher).Flush()
-		} else {
-			err = wsWriteServerText(wsConn, buf.Bytes())
-		}
+		err = writeStreamingPayload(w, wsConn, buf.Bytes())
 
 		if err != nil {
 			break
@@ -430,6 +435,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		defer wsConn.Close()
 	}
 
 	if wsConn == nil {
@@ -459,12 +465,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 		}); err != nil {
 			break
 		}
-		if wsConn == nil {
-			_, err = w.Write(buf.Bytes())
-			w.(http.Flusher).Flush()
-		} else {
-			err = wsWriteServerText(wsConn, buf.Bytes())
-		}
+		err = writeStreamingPayload(w, wsConn, buf.Bytes())
 
 		if err != nil {
 			break
@@ -513,6 +514,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		defer wsConn.Close()
 	}
 
 	if wsConn == nil {
@@ -563,15 +565,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		var err error
-		if wsConn == nil {
-			_, err = w.Write(buf.Bytes())
-			w.(http.Flusher).Flush()
-		} else {
-			err = wsWriteServerText(wsConn, buf.Bytes())
-		}
-
-		if err != nil {
+		if err := writeStreamingPayload(w, wsConn, buf.Bytes()); err != nil {
 			break
 		}
 	}

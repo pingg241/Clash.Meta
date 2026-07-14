@@ -316,7 +316,12 @@ func pointerOrDefaultTuicServer(p *tuicServerSchema, def LC.TuicServer) LC.TuicS
 
 func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	general := &configSchema{}
-	if err := render.DecodeJSON(r.Body, &general); err != nil {
+	if err, tooLarge := decodeJSONObjectBody(r, general, maxConfigBody); err != nil {
+		if tooLarge {
+			render.Status(r, http.StatusRequestEntityTooLarge)
+			render.JSON(w, r, newError("payload exceeds 16MB limit"))
+			return
+		}
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return
@@ -396,7 +401,12 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 		Path    string `json:"path"`
 		Payload string `json:"payload"`
 	}{}
-	if err := render.DecodeJSON(r.Body, &req); err != nil {
+	if err, tooLarge := decodeJSONBody(r, &req, maxConfigBody); err != nil {
+		if tooLarge {
+			render.Status(r, http.StatusRequestEntityTooLarge)
+			render.JSON(w, r, newError("payload exceeds 16MB limit"))
+			return
+		}
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return

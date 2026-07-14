@@ -13,6 +13,17 @@ import (
 	"github.com/metacubex/http"
 )
 
+func parseConnectionInterval(value string) (int, error) {
+	if value == "" {
+		return 1000, nil
+	}
+	t, err := strconv.Atoi(value)
+	if err != nil || t < 1 || t > 3600000 {
+		return 0, ErrBadRequest
+	}
+	return t, nil
+}
+
 func connectionRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", getConnections)
@@ -28,23 +39,18 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	interval, err := parseConnectionInterval(r.URL.Query().Get("interval"))
+	if err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, ErrBadRequest)
+		return
+	}
+
 	conn, _, err := wsUpgrade(r, w)
 	if err != nil {
 		return
 	}
-
-	intervalStr := r.URL.Query().Get("interval")
-	interval := 1000
-	if intervalStr != "" {
-		t, err := strconv.Atoi(intervalStr)
-		if err != nil {
-			render.Status(r, http.StatusBadRequest)
-			render.JSON(w, r, ErrBadRequest)
-			return
-		}
-
-		interval = t
-	}
+	defer conn.Close()
 
 	buf := &bytes.Buffer{}
 	sendSnapshot := func() error {
@@ -54,7 +60,7 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
-		return wsWriteServerText(conn, buf.Bytes())
+		return wsWriteServerTextWithDeadline(conn, buf.Bytes())
 	}
 
 	if err := sendSnapshot(); err != nil {
@@ -72,16 +78,20 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 
 func closeConnection(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if c := statistic.DefaultManager.Get(id); c != nil {
-		_ = c.Close()
+	_, err := statistic.DefaultManager.Close(id)
+	if err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, newError(err.Error()))
+		return
 	}
 	render.NoContent(w, r)
 }
 
 func closeAllConnections(w http.ResponseWriter, r *http.Request) {
-	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
-		_ = c.Close()
-		return true
-	})
+	if err := statistic.DefaultManager.CloseAll(); err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
 	render.NoContent(w, r)
 }

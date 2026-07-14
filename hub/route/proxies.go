@@ -76,7 +76,12 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 	req := struct {
 		Name string `json:"name"`
 	}{}
-	if err := render.DecodeJSON(r.Body, &req); err != nil {
+	if err, tooLarge := decodeJSONBody(r, &req, maxControlBody); err != nil {
+		if tooLarge {
+			render.Status(r, http.StatusRequestEntityTooLarge)
+			render.JSON(w, r, newError("payload exceeds 1MB limit"))
+			return
+		}
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return
@@ -159,5 +164,3 @@ func unfixedProxy(w http.ResponseWriter, r *http.Request) {
 	render.Status(r, http.StatusBadRequest)
 	render.JSON(w, r, ErrBadRequest)
 }
-
-

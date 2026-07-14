@@ -11,6 +11,25 @@ import (
 	"github.com/metacubex/http"
 )
 
+const maxStoragePayload = 1024 * 1024
+
+func readStoragePayload(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxStoragePayload+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxStoragePayload {
+		return nil, errStoragePayloadTooLarge
+	}
+	return data, nil
+}
+
+var errStoragePayloadTooLarge = &payloadTooLargeError{}
+
+type payloadTooLargeError struct{}
+
+func (*payloadTooLargeError) Error() string { return "payload exceeds 1MB limit" }
+
 func storageRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/{key}", getStorage)
@@ -32,8 +51,13 @@ func getStorage(w http.ResponseWriter, r *http.Request) {
 
 func setStorage(w http.ResponseWriter, r *http.Request) {
 	key := getEscapeParam(r, "key")
-	data, err := io.ReadAll(r.Body)
+	data, err := readStoragePayload(r.Body)
 	if err != nil {
+		if err == errStoragePayloadTooLarge {
+			render.Status(r, http.StatusRequestEntityTooLarge)
+			render.JSON(w, r, newError(err.Error()))
+			return
+		}
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, newError(err.Error()))
 		return
@@ -41,11 +65,6 @@ func setStorage(w http.ResponseWriter, r *http.Request) {
 	if !json.Valid(data) {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
-		return
-	}
-	if len(data) > 1024*1024 {
-		render.Status(r, http.StatusRequestEntityTooLarge)
-		render.JSON(w, r, newError("payload exceeds 1MB limit"))
 		return
 	}
 	cachefile.Cache().SetStorage(key, data)

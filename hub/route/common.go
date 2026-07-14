@@ -17,6 +17,11 @@ import (
 	"github.com/metacubex/http"
 )
 
+const (
+	websocketWriteTimeout = 5 * time.Second
+	httpWriteTimeout      = 5 * time.Second
+)
+
 // When name is composed of a partial escape string, Golang does not unescape it
 func getEscapeParam(r *http.Request, paramName string) string {
 	param := chi.URLParam(r, paramName)
@@ -105,6 +110,12 @@ func wsUpgrade(r *http.Request, w http.ResponseWriter) (conn net.Conn, rw *bufio
 
 	conn, rw, err = http.NewResponseController(w).Hijack()
 	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+			conn = nil
+			rw = nil
+			return nil, nil, err
+		}
 		body := err.Error()
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
@@ -112,18 +123,37 @@ func wsUpgrade(r *http.Request, w http.ResponseWriter) (conn net.Conn, rw *bufio
 		w.Write([]byte(body))
 		return nil, nil, err
 	}
+	closeOnError := true
+	defer func() {
+		if closeOnError {
+			_ = conn.Close()
+			conn = nil
+			rw = nil
+		}
+	}()
 
 	// Clear deadlines set by server.
-	conn.SetDeadline(time.Time{})
+	if err = conn.SetDeadline(time.Time{}); err != nil {
+		return nil, nil, err
+	}
 
-	rw.Writer.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+	if _, err = rw.Writer.WriteString("HTTP/1.1 101 Switching Protocols\r\n"); err != nil {
+		return nil, nil, err
+	}
 	header := http.Header{}
 	header.Set("Upgrade", "websocket")
 	header.Set("Connection", "Upgrade")
 	header.Set("Sec-WebSocket-Accept", N.GetWebSocketSecAccept(nonce))
-	header.Write(rw.Writer)
-	rw.Writer.WriteString("\r\n")
-	err = rw.Writer.Flush()
+	if err = header.Write(rw.Writer); err != nil {
+		return nil, nil, err
+	}
+	if _, err = rw.Writer.WriteString("\r\n"); err != nil {
+		return nil, nil, err
+	}
+	if err = rw.Writer.Flush(); err != nil {
+		return nil, nil, err
+	}
+	closeOnError = false
 
 	return conn, rw, err
 }
@@ -154,18 +184,79 @@ func wsWriteServerMessage(w io.Writer, op byte, p []byte) error {
 		n = 10
 	}
 
-	_, err := w.Write(bts[:n])
-	if err != nil {
+	if err := writeAll(w, bts[:n]); err != nil {
 		return err
 	}
-	_, err = w.Write(p)
-	return err
+	return writeAll(w, p)
+}
+
+func writeAll(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+func wsWriteServerMessageWithTimeout(conn net.Conn, op byte, p []byte, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = websocketWriteTimeout
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	defer conn.SetWriteDeadline(time.Time{})
+	return wsWriteServerMessage(conn, op, p)
 }
 
 // wsWriteServerText is the same as wsWriteServerMessage with ws.OpText.
 func wsWriteServerText(w io.Writer, p []byte) error {
 	const opText = 0x1
 	return wsWriteServerMessage(w, opText, p)
+}
+
+func wsWriteServerTextWithTimeout(conn net.Conn, p []byte, timeout time.Duration) error {
+	const opText = 0x1
+	return wsWriteServerMessageWithTimeout(conn, opText, p, timeout)
+}
+
+func wsWriteServerTextWithDeadline(conn net.Conn, p []byte) error {
+	return wsWriteServerTextWithTimeout(conn, p, websocketWriteTimeout)
+}
+
+func writeStreamingPayload(w http.ResponseWriter, wsConn net.Conn, p []byte) error {
+	if wsConn != nil {
+		return wsWriteServerTextWithDeadline(wsConn, p)
+	}
+	return writeHTTPStreamingPayload(w, p, httpWriteTimeout)
+}
+
+func writeHTTPStreamingPayload(w http.ResponseWriter, p []byte, timeout time.Duration) error {
+	controller := http.NewResponseController(w)
+	deadlineSet := false
+	if timeout > 0 {
+		err := controller.SetWriteDeadline(time.Now().Add(timeout))
+		if err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		deadlineSet = err == nil
+	}
+	if _, err := w.Write(p); err != nil {
+		return err
+	}
+	if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	if deadlineSet {
+		return controller.SetWriteDeadline(time.Time{})
+	}
+	return nil
 }
 
 // wsWriteServerBinary is the same as wsWriteServerMessage with ws.OpBinary.

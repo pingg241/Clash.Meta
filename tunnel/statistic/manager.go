@@ -1,6 +1,7 @@
 package statistic
 
 import (
+	"errors"
 	"os"
 	"time"
 
@@ -40,8 +41,8 @@ type Manager struct {
 	proxyUploadTotal   atomic.Int64
 	proxyDownloadTotal atomic.Int64
 	pid                int32
-	memory             uint64
-	memoryAt           int64 // unix second of last RSS sample
+	memory             atomic.Uint64
+	memoryAt           atomic.Int64 // unix second of last RSS sample
 }
 
 func (m *Manager) Join(c Tracker) {
@@ -60,6 +61,26 @@ func (m *Manager) Get(id string) (c Tracker) {
 		c = value
 	}
 	return
+}
+
+func (m *Manager) Close(id string) (bool, error) {
+	c := m.Get(id)
+	if c == nil {
+		return false, nil
+	}
+	return true, c.Close()
+}
+
+// CloseAll attempts every live tracker and returns all close failures.
+func (m *Manager) CloseAll() error {
+	var errs []error
+	m.Range(func(c Tracker) bool {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		return true
+	})
+	return errors.Join(errs...)
 }
 
 func (m *Manager) Range(f func(c Tracker) bool) {
@@ -100,11 +121,11 @@ func (m *Manager) Total() (up, down int64) {
 func (m *Manager) Memory() uint64 {
 	// RSS sampling is relatively expensive; cache for ~1s (matches UI poll).
 	now := time.Now().Unix()
-	if now != m.memoryAt {
+	if now != m.memoryAt.Load() {
 		m.updateMemory()
-		m.memoryAt = now
+		m.memoryAt.Store(now)
 	}
-	return m.memory
+	return m.memory.Load()
 }
 
 func (m *Manager) Snapshot() *Snapshot {
@@ -118,7 +139,7 @@ func (m *Manager) Snapshot() *Snapshot {
 		UploadTotal:   m.uploadTotal.Load(),
 		DownloadTotal: m.downloadTotal.Load(),
 		Connections:   connections,
-		Memory:        m.memory,
+		Memory:        m.memory.Load(),
 	}
 }
 
@@ -127,7 +148,7 @@ func (m *Manager) updateMemory() {
 	if err != nil {
 		return
 	}
-	m.memory = stat.RSS
+	m.memory.Store(stat.RSS)
 }
 
 func (m *Manager) ResetStatistic() {
