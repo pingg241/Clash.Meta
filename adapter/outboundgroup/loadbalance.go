@@ -250,6 +250,10 @@ func (lb *LoadBalance) Now() string {
 	return ""
 }
 
+func (lb *LoadBalance) NowProxy() C.Proxy {
+	return nil
+}
+
 func NewLoadBalance(option *GroupCommonOption, emptyFallback C.Proxy, providers []P.ProxyProvider, strategy string) (lb *LoadBalance, err error) {
 	var strategyFn strategyFn
 	switch strategy {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
@@ -17,9 +18,6 @@ import (
 var (
 	// DefaultResolver aim to resolve ip
 	DefaultResolver Resolver
-
-	// ProxyServerHostResolver resolve ip for proxies server host, only nil when DefaultResolver is nil
-	ProxyServerHostResolver Resolver
 
 	// DirectHostResolver resolve ip for direct outbound host, only nil when DefaultResolver is nil
 	DirectHostResolver Resolver
@@ -37,6 +35,31 @@ var (
 	// DefaultDNSTimeout defined the default dns request timeout
 	DefaultDNSTimeout = time.Second * 5
 )
+
+type resolverReference struct {
+	resolver Resolver
+}
+
+var proxyServerHostResolver atomic.Pointer[resolverReference]
+
+// ProxyServerHostResolver returns one atomic snapshot of the resolver used for
+// proxy server hosts. Configuration reloads may replace it concurrently with
+// active outbound dials.
+func ProxyServerHostResolver() Resolver {
+	reference := proxyServerHostResolver.Load()
+	if reference == nil {
+		return nil
+	}
+	return reference.resolver
+}
+
+func SetProxyServerHostResolver(r Resolver) {
+	if r == nil {
+		proxyServerHostResolver.Store(nil)
+		return
+	}
+	proxyServerHostResolver.Store(&resolverReference{resolver: r})
+}
 
 var (
 	ErrIPNotFound   = errors.New("couldn't find ip")
@@ -172,6 +195,24 @@ func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]netip
 	}
 
 	return SystemResolver.LookupIP(ctx, host)
+}
+
+// LookupIPWithResolverFamily applies an explicit address-family request while
+// preserving the normal hosts, IPv6 policy, and system-resolver fallbacks.
+func LookupIPWithResolverFamily(
+	ctx context.Context,
+	host string,
+	r Resolver,
+	ipv4 bool,
+	ipv6 bool,
+) ([]netip.Addr, error) {
+	if ipv4 && !ipv6 {
+		return LookupIPv4WithResolver(ctx, host, r)
+	}
+	if ipv6 && !ipv4 {
+		return LookupIPv6WithResolver(ctx, host, r)
+	}
+	return LookupIPWithResolver(ctx, host, r)
 }
 
 // LookupIP with a host, return ip

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/callback"
@@ -24,37 +25,57 @@ func urlTestWithTolerance(tolerance uint16) urlTestOption {
 
 type URLTest struct {
 	*GroupBase
-	selected       string
 	testUrl        string
 	expectedStatus string
 	tolerance      uint16
 	disableUDP     bool
+	stateMu        sync.Mutex
+	selection      proxySelection
 	fastNode       C.Proxy
+	fastRevision   uint64
 	fastSingle     *singledo.Single[C.Proxy]
 }
 
 func (u *URLTest) Now() string {
-	return u.fast(false).Name()
+	return u.NowProxy().Name()
+}
+
+func (u *URLTest) NowProxy() C.Proxy {
+	return u.fast(false)
 }
 
 func (u *URLTest) Set(name string) error {
-	var p C.Proxy
-	for _, proxy := range u.GetProxies(false) {
-		if proxy.Name() == name {
-			p = proxy
-			break
-		}
+	proxy, err := findUniqueProxyByName(u.GetProxies(false), name)
+	if err != nil {
+		return err
 	}
-	if p == nil {
-		return errors.New("proxy not exist")
-	}
-	u.ForceSet(name)
+	u.setProxy(proxy)
 	return nil
 }
 
 func (u *URLTest) ForceSet(name string) {
-	u.selected = name
+	u.stateMu.Lock()
+	u.selection.setLegacyName(name)
+	u.fastNode = nil
 	u.fastSingle.Reset()
+	u.stateMu.Unlock()
+}
+
+func (u *URLTest) SetByID(id string) error {
+	proxy := findProxyByID(u.GetProxies(false), id)
+	if proxy == nil {
+		return errors.New("proxy ID does not exist")
+	}
+	u.setProxy(proxy)
+	return nil
+}
+
+func (u *URLTest) setProxy(proxy C.Proxy) {
+	u.stateMu.Lock()
+	u.selection.setProxy(proxy)
+	u.fastNode = nil
+	u.fastSingle.Reset()
+	u.stateMu.Unlock()
 }
 
 // DialContext implements C.ProxyAdapter
@@ -105,17 +126,33 @@ func (u *URLTest) healthCheck() {
 }
 
 func (u *URLTest) fast(touch bool) C.Proxy {
-	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
-		proxies := u.GetProxies(touch)
-		if u.selected != "" {
-			for _, proxy := range proxies {
-				if !proxy.AliveForTestUrl(u.testUrl) {
-					continue
-				}
-				if proxy.Name() == u.selected {
-					u.fastNode = proxy
-					return proxy, nil
-				}
+	proxies, revision := u.getProxiesSnapshot(touch)
+	u.stateMu.Lock()
+	defer u.stateMu.Unlock()
+
+	// A caller can be descheduled after capturing an older member snapshot.
+	// Never let it become the owner of the reset single-flight and cache an old
+	// node under the current revision.
+	if revision < u.fastRevision {
+		if u.fastNode != nil {
+			return u.fastNode
+		}
+		return proxies[0]
+	}
+	if revision > u.fastRevision {
+		u.fastRevision = revision
+		u.fastNode = nil
+		u.fastSingle.Reset()
+	}
+
+	elm, _, _ := u.fastSingle.Do(func() (C.Proxy, error) {
+		if u.selection.fixedName() != "" {
+			selected, err := u.selection.resolve(proxies)
+			if err != nil {
+				u.selection.clear()
+			} else if selected != nil && selected.AliveForTestUrl(u.testUrl) {
+				u.fastNode = selected
+				return selected, nil
 			}
 		}
 
@@ -124,7 +161,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		fastNotExist := true
 
 		for _, proxy := range proxies[1:] {
-			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
+			if u.fastNode != nil && proxy.Id() == u.fastNode.Id() {
 				fastNotExist = false
 			}
 
@@ -145,10 +182,6 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		}
 		return u.fastNode, nil
 	})
-	if shared && touch { // a shared fastSingle.Do() may cause providers untouched, so we touch them again
-		u.Touch()
-	}
-
 	return elm
 }
 
@@ -177,11 +210,17 @@ func (u *URLTest) MarshalJSON() ([]byte, error) {
 		"all":            all,
 		"testUrl":        u.testUrl,
 		"expectedStatus": u.expectedStatus,
-		"fixed":          u.selected,
+		"fixed":          u.fixedName(),
 		"hidden":         u.Hidden(),
 		"icon":           u.Icon(),
 		"emptyFallback":  u.EmptyFallback().Name(),
 	})
+}
+
+func (u *URLTest) fixedName() string {
+	u.stateMu.Lock()
+	defer u.stateMu.Unlock()
+	return u.selection.fixedName()
 }
 
 func (u *URLTest) Providers() []P.ProxyProvider {

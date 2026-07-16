@@ -3,6 +3,8 @@ package updater
 import (
 	"context"
 	"errors"
+	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,6 +118,48 @@ func TestGeoUpdaterCancelAndReregister(t *testing.T) {
 	case <-second.done:
 	default:
 		t.Fatal("cancel returned before the updater stopped")
+	}
+}
+
+func TestGeoUpdaterRejectsInvalidIntervalWithoutCancelingActiveRegistration(t *testing.T) {
+	oldDuration := geoUpdateDuration
+	oldUpdateTime := geoUpdateTime
+	oldUpdate := geoUpdateDatabases
+	oldInterval := GeoUpdateInterval()
+	geoUpdateDuration = func(int) time.Duration { return time.Hour }
+	geoUpdateTime = func() (time.Time, error) { return time.Now(), nil }
+	geoUpdateDatabases = func(context.Context) error { return nil }
+	SetGeoUpdateInterval(1)
+	if err := RegisterGeoUpdaterWithCancel(); err != nil {
+		t.Fatal(err)
+	}
+	registration := geoUpdateRegistration
+	t.Cleanup(func() {
+		SetGeoUpdateInterval(1)
+		_ = CancelGeoUpdater()
+		geoUpdateDuration = oldDuration
+		geoUpdateTime = oldUpdateTime
+		geoUpdateDatabases = oldUpdate
+		SetGeoUpdateInterval(oldInterval)
+	})
+
+	invalid := []int{0, -1}
+	if strconv.IntSize == 64 {
+		invalid = append(invalid, int(math.MaxInt64/int64(time.Hour))+1)
+	}
+	for _, interval := range invalid {
+		SetGeoUpdateInterval(interval)
+		if err := RegisterGeoUpdaterWithCancel(); !errors.Is(err, ErrInvalidGeoUpdateInterval) {
+			t.Fatalf("interval %d error = %v", interval, err)
+		}
+		if geoUpdateRegistration != registration {
+			t.Fatalf("interval %d replaced the active registration", interval)
+		}
+		select {
+		case <-registration.done:
+			t.Fatalf("interval %d canceled the active registration", interval)
+		default:
+		}
 	}
 }
 

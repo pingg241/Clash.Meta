@@ -14,6 +14,7 @@ type ProxyGroup interface {
 	Providers() []P.ProxyProvider
 	Proxies() []C.Proxy
 	Now() string
+	NowProxy() C.Proxy
 	Touch()
 
 	Hidden() bool
@@ -32,6 +33,14 @@ type SelectAble interface {
 	ForceSet(name string)
 }
 
+type SelectAbleByID interface {
+	SetByID(id string) error
+}
+
 var _ SelectAble = (*Fallback)(nil)
 var _ SelectAble = (*URLTest)(nil)
 var _ SelectAble = (*Selector)(nil)
+
+var _ SelectAbleByID = (*Fallback)(nil)
+var _ SelectAbleByID = (*URLTest)(nil)
+var _ SelectAbleByID = (*Selector)(nil)

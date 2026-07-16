@@ -39,6 +39,7 @@ type GroupBase struct {
 	getProxiesMutex  sync.Mutex
 	providerVersions []uint32
 	providerProxies  []C.Proxy
+	proxiesRevision  uint64
 }
 
 type GroupBaseOption struct {
@@ -120,6 +121,15 @@ func (gb *GroupBase) Touch() {
 }
 
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
+	proxies, _ := gb.getProxiesSnapshot(touch)
+	return proxies
+}
+
+// getProxiesSnapshot returns members and the revision that published exactly
+// those members. Callers using the revision as a cache key must not read it in
+// a separate lock acquisition, because a provider refresh can otherwise pair
+// an old member slice with a new revision.
+func (gb *GroupBase) getProxiesSnapshot(touch bool) ([]C.Proxy, uint64) {
 	providerVersions := make([]uint32, len(gb.providers))
 	for i, pd := range gb.providers {
 		if touch { // touch first
@@ -133,8 +143,8 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	defer gb.getProxiesMutex.Unlock()
 
 	// return the cached proxies if version not changed
-	if slices.Equal(providerVersions, gb.providerVersions) {
-		return gb.providerProxies
+	if gb.providerProxies != nil && slices.Equal(providerVersions, gb.providerVersions) {
+		return gb.providerProxies, gb.proxiesRevision
 	}
 
 	var proxies []C.Proxy
@@ -224,14 +234,14 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	}
 
 	if len(proxies) == 0 {
-		return []C.Proxy{gb.EmptyFallback()}
+		proxies = []C.Proxy{gb.EmptyFallback()}
 	}
 
-	// only cache when proxies not empty
 	gb.providerVersions = providerVersions
 	gb.providerProxies = proxies
+	gb.proxiesRevision++
 
-	return proxies
+	return proxies, gb.proxiesRevision
 }
 
 func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {

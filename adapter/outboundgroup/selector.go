@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -12,8 +13,9 @@ import (
 type Selector struct {
 	*GroupBase
 	disableUDP bool
-	selected   string
 	testUrl    string
+	stateMu    sync.Mutex
+	selection  proxySelection
 }
 
 // DialContext implements C.ProxyAdapter
@@ -73,22 +75,39 @@ func (s *Selector) MarshalJSON() ([]byte, error) {
 }
 
 func (s *Selector) Now() string {
-	return s.selectedProxy(false).Name()
+	return s.NowProxy().Name()
+}
+
+func (s *Selector) NowProxy() C.Proxy {
+	return s.selectedProxy(false)
 }
 
 func (s *Selector) Set(name string) error {
-	for _, proxy := range s.GetProxies(false) {
-		if proxy.Name() == name {
-			s.selected = name
-			return nil
-		}
+	proxy, err := findUniqueProxyByName(s.GetProxies(false), name)
+	if err != nil {
+		return err
 	}
+	s.stateMu.Lock()
+	s.selection.setProxy(proxy)
+	s.stateMu.Unlock()
+	return nil
+}
 
-	return errors.New("proxy not exist")
+func (s *Selector) SetByID(id string) error {
+	proxy := findProxyByID(s.GetProxies(false), id)
+	if proxy == nil {
+		return errors.New("proxy ID does not exist")
+	}
+	s.stateMu.Lock()
+	s.selection.setProxy(proxy)
+	s.stateMu.Unlock()
+	return nil
 }
 
 func (s *Selector) ForceSet(name string) {
-	s.selected = name
+	s.stateMu.Lock()
+	s.selection.setLegacyName(name)
+	s.stateMu.Unlock()
 }
 
 // Unwrap implements C.ProxyAdapter
@@ -98,12 +117,13 @@ func (s *Selector) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 
 func (s *Selector) selectedProxy(touch bool) C.Proxy {
 	proxies := s.GetProxies(touch)
-	for _, proxy := range proxies {
-		if proxy.Name() == s.selected {
-			return proxy
-		}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	proxy, err := s.selection.resolve(proxies)
+	if err == nil && proxy != nil {
+		return proxy
 	}
-
+	s.selection.clear()
 	return proxies[0]
 }
 
@@ -116,7 +136,7 @@ func (s *Selector) Proxies() []C.Proxy {
 }
 
 func NewSelector(option *GroupCommonOption, emptyFallback C.Proxy, providers []P.ProxyProvider) *Selector {
-	return &Selector{
+	selector := &Selector{
 		GroupBase: NewGroupBase(GroupBaseOption{
 			Name:           option.Name,
 			Type:           C.Selector,
@@ -130,8 +150,9 @@ func NewSelector(option *GroupCommonOption, emptyFallback C.Proxy, providers []P
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
-		selected:   emptyFallback.Name(),
 		disableUDP: option.DisableUDP,
 		testUrl:    option.URL,
 	}
+	selector.selection.setProxy(emptyFallback)
+	return selector
 }

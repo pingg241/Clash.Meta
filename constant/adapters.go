@@ -121,6 +121,7 @@ type ProxyInfo struct {
 }
 
 type ProxyAdapter interface {
+	Id() string
 	Name() string
 	Type() AdapterType
 	Addr() string

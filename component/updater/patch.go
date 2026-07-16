@@ -3,6 +3,8 @@ package updater
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,7 +33,10 @@ var (
 	geoUpdateDatabases    = updateGeoDatabasesWithContext
 )
 
-var ErrGeoUpdaterStopTimeout = errors.New("GEO updater stop timed out")
+var (
+	ErrGeoUpdaterStopTimeout    = errors.New("GEO updater stop timed out")
+	ErrInvalidGeoUpdateInterval = errors.New("invalid GEO update interval")
+)
 
 type geoUpdaterRegistration struct {
 	cancel     context.CancelFunc
@@ -40,16 +45,19 @@ type geoUpdaterRegistration struct {
 }
 
 func RegisterGeoUpdaterWithCancel() error {
+	interval := GeoUpdateInterval()
+	if interval < 1 || int64(interval) > math.MaxInt64/int64(time.Hour) {
+		return fmt.Errorf("%w: %d hours", ErrInvalidGeoUpdateInterval, interval)
+	}
+	updateDuration := geoUpdateDuration(interval)
+	if updateDuration <= 0 {
+		return fmt.Errorf("%w: %d hours", ErrInvalidGeoUpdateInterval, interval)
+	}
+
 	geoUpdateOpMu.Lock()
 	defer geoUpdateOpMu.Unlock()
 	if err := cancelGeoUpdater(); err != nil {
 		return err
-	}
-
-	interval := GeoUpdateInterval()
-	if interval <= 0 {
-		log.Errorln("[GEO] Invalid update interval: %d", interval)
-		return nil
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -60,7 +68,6 @@ func RegisterGeoUpdaterWithCancel() error {
 
 	go func() {
 		defer close(registration.done)
-		updateDuration := geoUpdateDuration(interval)
 		ticker := time.NewTicker(updateDuration)
 		defer ticker.Stop()
 
