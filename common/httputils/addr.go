@@ -35,11 +35,16 @@ func SetAddrFromRequest(addr *NetAddr, request *http.Request) {
 	}
 }
 
+// SetAddrFromConn records the local and remote addresses of conn.
+func SetAddrFromConn(addr *NetAddr, conn net.Conn) {
+	addr.localAddr = conn.LocalAddr()
+	addr.remoteAddr = conn.RemoteAddr()
+}
+
 func NewAddrContext(addr *NetAddr, ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(connInfo httptrace.GotConnInfo) {
-			addr.localAddr = connInfo.Conn.LocalAddr()
-			addr.remoteAddr = connInfo.Conn.RemoteAddr()
+			SetAddrFromConn(addr, connInfo.Conn)
 		},
 	})
 }
