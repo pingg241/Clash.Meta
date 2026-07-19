@@ -1,381 +1,372 @@
 package updater
 
 import (
-	"archive/tar"
-	"archive/zip"
-	"bytes"
-	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path"
 	"path/filepath"
-	"strings"
 	"sync"
-	"syscall"
 
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+)
+
+const (
+	// Dashboard bundles are static assets and normally far below these bounds.
+	// The headroom accommodates source maps without permitting unbounded input.
+	maxUIArchiveSize    int64 = 32 << 20
+	maxUIExpandedSize   int64 = 128 << 20
+	maxUIFileSize       int64 = 32 << 20
+	maxUIArchiveEntries       = 4096
+)
+
+var (
+	ErrUIUpdateBusy  = errors.New("UI update worker is busy")
+	ErrUIUpdateStale = errors.New("UI update generation is stale")
 )
 
 type UIUpdater struct {
 	externalUIURL  string
 	externalUIPath string
 	autoDownloadUI bool
-
-	mutex sync.Mutex
 }
 
-type compressionType int
+type uiUpdateTask struct {
+	updater    *UIUpdater
+	generation uint64
+	force      bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	err        error
+}
 
-const (
-	typeUnknown compressionType = iota
-	typeZip
-	typeTarGzip
+type uiUpdateCoordinator struct {
+	mu                sync.Mutex
+	generation        uint64
+	current           *UIUpdater
+	currentGeneration uint64
+	active            *uiUpdateTask
+	pending           *uiUpdateTask
+	workerRunning     bool
+}
+
+var (
+	DefaultUiUpdater   = &UIUpdater{}
+	defaultUIUpdaterMu sync.RWMutex
+	uiUpdates          = &uiUpdateCoordinator{}
+	downloadUIArchive  = downloadToFile
 )
 
-func (t compressionType) String() string {
-	switch t {
-	case typeZip:
-		return "zip"
-	case typeTarGzip:
-		return "tar.gz"
-	default:
-		return "unknown"
-	}
+func SetDefaultUIUpdater(updater *UIUpdater) {
+	defaultUIUpdaterMu.Lock()
+	DefaultUiUpdater = updater
+	defaultUIUpdaterMu.Unlock()
 }
 
-var DefaultUiUpdater = &UIUpdater{}
+func GetDefaultUIUpdater() *UIUpdater {
+	defaultUIUpdaterMu.RLock()
+	updater := DefaultUiUpdater
+	defaultUIUpdaterMu.RUnlock()
+	return updater
+}
 
 func NewUiUpdater(externalUI, externalUIURL, externalUIName string) *UIUpdater {
 	updater := &UIUpdater{}
-	// checkout externalUI exist
 	if externalUI != "" {
 		updater.autoDownloadUI = true
 		updater.externalUIPath = C.Path.Resolve(externalUI)
 	} else {
-		// default externalUI path
-		updater.externalUIPath = path.Join(C.Path.HomeDir(), "ui")
+		updater.externalUIPath = filepath.Join(C.Path.HomeDir(), "ui")
 	}
-
-	// checkout UIpath/name exist
 	if externalUIName != "" {
 		updater.autoDownloadUI = true
-		updater.externalUIPath = path.Join(updater.externalUIPath, externalUIName)
+		updater.externalUIPath = filepath.Join(updater.externalUIPath, externalUIName)
 	}
-
 	if externalUIURL != "" {
 		updater.externalUIURL = externalUIURL
 	}
 	return updater
 }
 
+// AutoDownloadUI only registers work. Network and filesystem operations run
+// in the single bounded UI worker after the caller has released lifecycle
+// locks.
 func (u *UIUpdater) AutoDownloadUI() {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
-	if u.autoDownloadUI {
-		dirEntries, _ := os.ReadDir(u.externalUIPath)
-		if len(dirEntries) > 0 {
-			log.Infoln("UI already exists, skip downloading")
-		} else {
-			log.Infoln("External UI downloading ...")
-			err := u.downloadUI()
-			if err != nil {
-				log.Errorln("Error downloading UI: %s", err)
-			}
-		}
+	if u == nil {
+		return
 	}
+	uiUpdates.scheduleAuto(u)
 }
 
 func (u *UIUpdater) DownloadUI() error {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
-	return u.downloadUI()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultHttpTimeout)
+	defer cancel()
+	return u.DownloadUIContext(ctx)
 }
 
-func detectFileType(data []byte) compressionType {
-	if len(data) < 4 {
-		return typeUnknown
+func (u *UIUpdater) DownloadUIContext(ctx context.Context) error {
+	if u == nil {
+		return errors.New("UI updater is unavailable")
 	}
-
-	// Zip: 0x50 0x4B 0x03 0x04
-	if data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04 {
-		return typeZip
+	if ctx == nil {
+		ctx = context.Background()
 	}
-
-	// GZip: 0x1F 0x8B
-	if data[0] == 0x1F && data[1] == 0x8B {
-		return typeTarGzip
-	}
-
-	return typeUnknown
-}
-
-func (u *UIUpdater) downloadUI() error {
-	data, err := downloadForBytes(u.externalUIURL)
-	if err != nil {
-		return fmt.Errorf("can't download file: %w", err)
-	}
-
-	tmpDir := C.Path.Resolve("downloadUI.tmp")
-	defer os.RemoveAll(tmpDir)
-
-	os.RemoveAll(tmpDir) // cleanup tmp dir before extract
-	log.Debugln("extractedFolder: %s", tmpDir)
-	err = extract(data, tmpDir)
-	if err != nil {
-		return fmt.Errorf("can't extract compressed file: %w", err)
-	}
-
-	log.Debugln("cleanupFolder: %s", u.externalUIPath)
-	err = cleanup(u.externalUIPath) // cleanup files in dir don't remove dir itself
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("cleanup exist file error: %w", err)
-		}
-	}
-
-	err = u.prepareUIPath()
-	if err != nil {
-		return fmt.Errorf("prepare UI path failed: %w", err)
-	}
-
-	log.Debugln("moveFolder from %s to %s", tmpDir, u.externalUIPath)
-	err = moveDir(tmpDir, u.externalUIPath) // move files from tmp to target
-	if err != nil {
-		return fmt.Errorf("move UI folder failed: %w", err)
-	}
-	return nil
-}
-
-func (u *UIUpdater) prepareUIPath() error {
-	if _, err := os.Stat(u.externalUIPath); os.IsNotExist(err) {
-		log.Infoln("dir %s does not exist, creating", u.externalUIPath)
-		if err := os.MkdirAll(u.externalUIPath, os.ModePerm); err != nil {
-			log.Warnln("create dir %s error: %s", u.externalUIPath, err)
-		}
-	}
-	return nil
-}
-
-func unzip(data []byte, dest string) error {
-	r, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	task, err := uiUpdates.scheduleManual(ctx, u)
 	if err != nil {
 		return err
 	}
-
-	// check whether or not only exists singleRoot dir
-
-	for _, f := range r.File {
-		fpath := filepath.Join(dest, f.Name)
-
-		if !inDest(fpath, dest) {
-			return fmt.Errorf("invalid file path: %s", fpath)
-		}
-		info := f.FileInfo()
-		if info.IsDir() {
-			os.MkdirAll(fpath, os.ModePerm)
-			continue
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			continue // disallow symlink
-		}
-		if err = os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
-			return err
-		}
-		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode().Perm())
-		if err != nil {
-			return err
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(outFile, rc)
-		outFile.Close()
-		rc.Close()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func untgz(data []byte, dest string) error {
-	gzr, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	defer gzr.Close()
-
-	tr := tar.NewReader(gzr)
-
-	for {
-		header, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-
-		fpath := filepath.Join(dest, header.Name)
-
-		if !inDest(fpath, dest) {
-			return fmt.Errorf("invalid file path: %s", fpath)
-		}
-
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err = os.MkdirAll(fpath, os.FileMode(header.Mode)); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err = os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
-				return err
-			}
-			outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(header.Mode).Perm())
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(outFile, tr); err != nil {
-				outFile.Close()
-				return err
-			}
-			outFile.Close()
-		}
-	}
-	return nil
-}
-
-func extract(data []byte, dest string) error {
-	fileType := detectFileType(data)
-	log.Debugln("compression Type: %s", fileType)
-	switch fileType {
-	case typeZip:
-		return unzip(data, dest)
-	case typeTarGzip:
-		return untgz(data, dest)
-	default:
-		return fmt.Errorf("unknown or unsupported file type")
-	}
-}
-
-func cleanTarPath(path string) string {
-	// remove prefix ./ or ../
-	path = strings.TrimPrefix(path, "./")
-	path = strings.TrimPrefix(path, "../")
-
-	// normalize path
-	path = filepath.Clean(path)
-
-	// transfer delimiters to system std
-	path = filepath.FromSlash(path)
-
-	// remove prefix path delimiters
-	path = strings.TrimPrefix(path, string(os.PathSeparator))
-
-	return path
-}
-
-func cleanup(root string) error {
-	dirEntryList, err := os.ReadDir(root)
-	if err != nil {
-		return err
-	}
-
-	for _, dirEntry := range dirEntryList {
-		err = os.RemoveAll(filepath.Join(root, dirEntry.Name()))
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func moveDir(src string, dst string) error {
-	dirEntryList, err := os.ReadDir(src)
-	if err != nil {
-		return err
-	}
-
-	if len(dirEntryList) == 1 && dirEntryList[0].IsDir() {
-		src = filepath.Join(src, dirEntryList[0].Name())
-		log.Debugln("match the singleRoot: %s", src)
-		dirEntryList, err = os.ReadDir(src)
-		if err != nil {
-			return err
-		}
-	}
-
-	for _, dirEntry := range dirEntryList {
-		srcPath := filepath.Join(src, dirEntry.Name())
-		dstPath := filepath.Join(dst, dirEntry.Name())
-		err = os.Rename(srcPath, dstPath)
-		if err != nil {
-			// Fallback for invalid cross-device link (errno:18).
-			if errors.Is(err, syscall.Errno(18)) {
-				err = copyAll(srcPath, dstPath)
-				_ = os.RemoveAll(srcPath)
-			}
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// copyAll copy the src path and any children it contains to dst
-// modify from [os.CopyFS]
-func copyAll(src, dst string) error {
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		fpath, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		newPath := filepath.Join(dst, fpath)
-
-		switch info.Mode().Type() {
-		case os.ModeDir:
-			return os.MkdirAll(newPath, info.Mode().Perm())
-		case os.ModeSymlink:
-			target, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(target, newPath)
-		case 0:
-			r, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			defer r.Close()
-			w, err := os.OpenFile(newPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
-			if err != nil {
-				return err
-			}
-
-			if _, err := io.Copy(w, r); err != nil {
-				w.Close()
-				return &os.PathError{Op: "Copy", Path: newPath, Err: err}
-			}
-			return w.Close()
+	select {
+	case <-task.done:
+		return task.err
+	case <-task.ctx.Done():
+		select {
+		case <-task.done:
+			return task.err
 		default:
-			return &os.PathError{Op: "CopyFS", Path: path, Err: os.ErrInvalid}
+			return task.ctx.Err()
 		}
-	})
-}
-
-func inDest(fpath, dest string) bool {
-	if rel, err := filepath.Rel(dest, fpath); err == nil {
-		if filepath.IsLocal(rel) {
-			return true
+	case <-ctx.Done():
+		task.cancel()
+		select {
+		case <-task.done:
+			return task.err
+		default:
+			return ctx.Err()
 		}
 	}
-	return false
+}
+
+// CancelUIUpdater invalidates publication and requests cancellation without
+// waiting for a custom transport that ignores context cancellation.
+func CancelUIUpdater() {
+	uiUpdates.cancel()
+}
+
+func (coordinator *uiUpdateCoordinator) scheduleAuto(updater *UIUpdater) {
+	coordinator.mu.Lock()
+	if coordinator.current == updater {
+		if coordinator.active != nil && coordinator.active.updater == updater {
+			coordinator.mu.Unlock()
+			return
+		}
+		if coordinator.pending != nil && coordinator.pending.updater == updater {
+			coordinator.mu.Unlock()
+			return
+		}
+		if !updater.autoDownloadUI {
+			coordinator.mu.Unlock()
+			return
+		}
+	}
+	generation := coordinator.installGenerationLocked(updater)
+	coordinator.cancelActiveLocked()
+	coordinator.replacePendingLocked(nil)
+	if updater.autoDownloadUI {
+		coordinator.pending = newUIUpdateTask(context.Background(), updater, generation, false)
+		coordinator.startWorkerLocked()
+	}
+	coordinator.mu.Unlock()
+}
+
+func (coordinator *uiUpdateCoordinator) scheduleManual(ctx context.Context, updater *UIUpdater) (*uiUpdateTask, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	coordinator.mu.Lock()
+	defer coordinator.mu.Unlock()
+	if coordinator.current == nil {
+		coordinator.installGenerationLocked(updater)
+	}
+	if coordinator.current != updater {
+		return nil, ErrUIUpdateStale
+	}
+	if coordinator.active != nil {
+		return nil, ErrUIUpdateBusy
+	}
+	if coordinator.pending != nil {
+		if coordinator.pending.updater != updater || coordinator.pending.generation != coordinator.currentGeneration {
+			return nil, ErrUIUpdateBusy
+		}
+		coordinator.pending.force = true
+		return coordinator.pending, nil
+	}
+	task := newUIUpdateTask(ctx, updater, coordinator.currentGeneration, true)
+	coordinator.pending = task
+	coordinator.startWorkerLocked()
+	return task, nil
+}
+
+func (coordinator *uiUpdateCoordinator) installGenerationLocked(updater *UIUpdater) uint64 {
+	coordinator.generation++
+	coordinator.current = updater
+	coordinator.currentGeneration = coordinator.generation
+	return coordinator.currentGeneration
+}
+
+func (coordinator *uiUpdateCoordinator) cancel() {
+	coordinator.mu.Lock()
+	coordinator.generation++
+	coordinator.current = nil
+	coordinator.currentGeneration = coordinator.generation
+	coordinator.cancelActiveLocked()
+	coordinator.replacePendingLocked(nil)
+	coordinator.mu.Unlock()
+}
+
+func (coordinator *uiUpdateCoordinator) cancelActiveLocked() {
+	if coordinator.active != nil {
+		coordinator.active.cancel()
+	}
+}
+
+func (coordinator *uiUpdateCoordinator) replacePendingLocked(task *uiUpdateTask) {
+	if coordinator.pending != nil {
+		coordinator.pending.cancel()
+		coordinator.pending.err = ErrUIUpdateStale
+		close(coordinator.pending.done)
+	}
+	coordinator.pending = task
+}
+
+func (coordinator *uiUpdateCoordinator) startWorkerLocked() {
+	if coordinator.workerRunning {
+		return
+	}
+	coordinator.workerRunning = true
+	go coordinator.runWorker()
+}
+
+func (coordinator *uiUpdateCoordinator) runWorker() {
+	for {
+		coordinator.mu.Lock()
+		task := coordinator.pending
+		if task == nil {
+			coordinator.workerRunning = false
+			coordinator.mu.Unlock()
+			return
+		}
+		coordinator.pending = nil
+		coordinator.active = task
+		coordinator.mu.Unlock()
+
+		log.Infoln("External UI update started (generation %d)", task.generation)
+		err := runUIUpdateTask(task, coordinator)
+
+		coordinator.mu.Lock()
+		if coordinator.active == task {
+			coordinator.active = nil
+		}
+		task.err = err
+		close(task.done)
+		current := coordinator.current == task.updater && coordinator.currentGeneration == task.generation
+		coordinator.mu.Unlock()
+		task.cancel()
+
+		if err == nil {
+			if current {
+				log.Infoln("External UI update completed (generation %d)", task.generation)
+			}
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrUIUpdateStale) {
+			log.Errorln("External UI update failed (generation %d): %s", task.generation, err)
+		}
+	}
+}
+
+func runUIUpdateTask(task *uiUpdateTask, coordinator *uiUpdateCoordinator) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("UI update panic: %v", recovered)
+			if paths, pathErr := newUIWorkPaths(task.updater.externalUIPath); pathErr != nil {
+				err = errors.Join(err, pathErr)
+			} else {
+				err = errors.Join(err, recoverUIPublication(paths))
+			}
+		}
+	}()
+	return task.updater.runUpdate(task.ctx, task.generation, task.force, coordinator)
+}
+
+func (coordinator *uiUpdateCoordinator) isCurrent(updater *UIUpdater, generation uint64) bool {
+	coordinator.mu.Lock()
+	current := coordinator.current == updater && coordinator.currentGeneration == generation
+	coordinator.mu.Unlock()
+	return current
+}
+
+func newUIUpdateTask(parent context.Context, updater *UIUpdater, generation uint64, force bool) *uiUpdateTask {
+	ctx, cancel := context.WithTimeout(parent, defaultHttpTimeout)
+	return &uiUpdateTask{
+		updater:    updater,
+		generation: generation,
+		force:      force,
+		ctx:        ctx,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+	}
+}
+
+func (u *UIUpdater) runUpdate(ctx context.Context, generation uint64, force bool, coordinator *uiUpdateCoordinator) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !coordinator.isCurrent(u, generation) {
+		return ErrUIUpdateStale
+	}
+	if u.externalUIURL == "" {
+		return errors.New("external UI URL is empty")
+	}
+	if u.externalUIPath == "" {
+		return errors.New("external UI path is empty")
+	}
+	paths, err := newUIWorkPaths(u.externalUIPath)
+	if err != nil {
+		return err
+	}
+	if err := recoverUIPublication(paths); err != nil {
+		return fmt.Errorf("recover UI publication: %w", err)
+	}
+	if err := cleanupUIWorkPaths(paths); err != nil {
+		return fmt.Errorf("clean UI staging paths: %w", err)
+	}
+	if !force {
+		entries, readErr := os.ReadDir(u.externalUIPath)
+		if readErr == nil && len(entries) > 0 {
+			log.Infoln("UI already exists, skip downloading")
+			return nil
+		}
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return fmt.Errorf("inspect existing UI: %w", readErr)
+		}
+	}
+	defer cleanupUIWorkPaths(paths)
+	if err := os.MkdirAll(paths.parent, 0o755); err != nil {
+		return fmt.Errorf("prepare UI parent: %w", err)
+	}
+	if _, err := downloadUIArchive(ctx, u.externalUIURL, paths.archive, maxUIArchiveSize); err != nil {
+		return fmt.Errorf("download UI archive: %w", err)
+	}
+	if err := os.Mkdir(paths.staging, 0o755); err != nil {
+		return fmt.Errorf("prepare UI staging directory: %w", err)
+	}
+	if err := extractUIArchive(ctx, paths.archive, paths.staging); err != nil {
+		return fmt.Errorf("extract UI archive: %w", err)
+	}
+	candidate, err := selectUIRoot(paths.staging)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !coordinator.isCurrent(u, generation) {
+		return ErrUIUpdateStale
+	}
+	if err := publishUIDirectory(ctx, paths, candidate, func() bool {
+		return coordinator.isCurrent(u, generation)
+	}); err != nil {
+		return fmt.Errorf("publish UI directory: %w", err)
+	}
+	return nil
 }

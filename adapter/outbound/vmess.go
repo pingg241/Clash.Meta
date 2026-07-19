@@ -126,6 +126,7 @@ func (v *Vmess) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		if v.option.TLS {
 			wsOpts.TLS = true
 			wsOpts.TLSConfig, err = ca.GetTLSConfig(ca.Option{
+				CertPool: v.option.CertPool,
 				TLSConfig: &tls.Config{
 					ServerName:         host,
 					InsecureSkipVerify: v.option.SkipCertVerify,
@@ -249,6 +250,7 @@ func (v *Vmess) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 		host, _, _ := net.SplitHostPort(v.addr)
 
 		tlsOpts := mihomoVMess.TLSConfig{
+			CertPool:          v.option.CertPool,
 			Host:              host,
 			SkipCertVerify:    v.option.SkipCertVerify,
 			FingerPrint:       v.option.Fingerprint,
@@ -428,6 +430,7 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 		var tlsConfig *mihomoVMess.TLSConfig
 		if option.TLS {
 			tlsConfig = &mihomoVMess.TLSConfig{
+				CertPool:          option.CertPool,
 				Host:              option.ServerName,
 				SkipCertVerify:    option.SkipCertVerify,
 				FingerPrint:       option.Fingerprint,

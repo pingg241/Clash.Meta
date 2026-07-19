@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/metacubex/mihomo/component/geodata"
@@ -25,8 +26,11 @@ func ReadFile(path string) ([]byte, error) {
 	return io.ReadAll(reader)
 }
 
-func ReadAsset(file string) ([]byte, error) {
-	return ReadFile(C.Path.GetAssetLocation(file))
+func resolveAssetPath(path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return C.Path.GetAssetLocation(path)
 }
 
 func loadIP(geoipBytes []byte, country string) ([]*router.CIDR, error) {
@@ -62,7 +66,7 @@ func loadSite(geositeBytes []byte, list string) ([]*router.Domain, error) {
 type standardLoader struct{}
 
 func (d standardLoader) LoadSiteByPath(filename, list string) ([]*router.Domain, error) {
-	geositeBytes, err := ReadAsset(filename)
+	geositeBytes, err := ReadFile(resolveAssetPath(filename))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file: %s, base error: %s", filename, err.Error())
 	}
@@ -74,7 +78,7 @@ func (d standardLoader) LoadSiteByBytes(geositeBytes []byte, list string) ([]*ro
 }
 
 func (d standardLoader) LoadIPByPath(filename, country string) ([]*router.CIDR, error) {
-	geoipBytes, err := ReadAsset(filename)
+	geoipBytes, err := ReadFile(resolveAssetPath(filename))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file: %s, base error: %s", filename, err.Error())
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/atomic"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/loopback"
 	"github.com/metacubex/mihomo/component/nat"
 	"github.com/metacubex/mihomo/component/process"
@@ -36,17 +37,12 @@ const (
 )
 
 var (
-	status        = atomic.NewInt32Enum(Suspend)
-	udpInit       sync.Once
-	udpQueues     []chan C.PacketAdapter
-	natTable      = nat.New()
-	rules         []C.Rule
-	listeners     = make(map[string]C.InboundListener)
-	subRules      map[string][]C.Rule
-	proxies       = make(map[string]C.Proxy)
-	providers     map[string]P.ProxyProvider
-	ruleProviders map[string]P.RuleProvider
-	configMux     sync.RWMutex
+	status    = atomic.NewInt32Enum(Suspend)
+	udpInit   sync.Once
+	udpQueues []chan C.PacketAdapter
+	natTable  = nat.New()
+	listeners = make(map[string]C.InboundListener)
+	configMux sync.RWMutex
 
 	// for compatibility, lazy init
 	tcpQueue  chan C.ConnContext
@@ -54,19 +50,170 @@ var (
 	udpQueue  chan C.PacketAdapter
 	udpInOnce sync.Once
 
-	// Outbound Rule
-	mode = Rule
-
 	// default timeout for UDP session
 	udpTimeout = 60 * time.Second
 
 	findProcessMode = atomic.NewInt32Enum(process.FindProcessStrict)
 
-	snifferDispatcher *sniffer.Dispatcher
-	sniffingEnable    = false
-
 	ruleUpdateCallback = utils.NewCallback[P.RuleProvider]()
+	runtimeGeneration  atomic.Uint64
+	runtimeMutationMu  sync.Mutex
+	runtimeState       = atomic.NewPointer(&runtimeSnapshot{
+		mode:          Rule,
+		proxies:       map[string]C.Proxy{},
+		providers:     map[string]P.ProxyProvider{},
+		ruleProviders: map[string]P.RuleProvider{},
+		subRules:      map[string][]C.Rule{},
+		resolverState: resolver.RuntimeSnapshot(),
+		allProxies: ProxySnapshot{
+			Proxies: map[string]C.Proxy{},
+			ByID:    map[string]C.Proxy{},
+			Members: map[string][]C.Proxy{},
+		},
+	})
+	stagedRuntime   = atomic.NewPointer[RuntimeStage](nil)
+	activeBootstrap = atomic.NewPointer[RuntimeStage](nil)
 )
+
+type runtimeSnapshot struct {
+	generation           uint64
+	mode                 TunnelMode
+	sniffingEnable       bool
+	snifferDispatcher    *sniffer.Dispatcher
+	rules                []C.Rule
+	subRules             map[string][]C.Rule
+	proxies              map[string]C.Proxy
+	providers            map[string]P.ProxyProvider
+	ruleProviders        map[string]P.RuleProvider
+	resolverState        *resolver.RuntimeState
+	allProxies           ProxySnapshot
+	bootstrapInterface   string
+	bootstrapRoutingMark int
+}
+
+var ErrRuntimeStageActive = errors.New("a runtime candidate is already staged")
+
+// RuntimeStage identifies one candidate configuration. Its identity is kept
+// separate from the snapshot so delayed work from an older candidate can never
+// resolve through a newer candidate.
+type RuntimeStage struct {
+	snapshot atomic.Pointer[runtimeSnapshot]
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
+
+func (stage *RuntimeStage) Context() context.Context {
+	if stage == nil {
+		return context.Background()
+	}
+	return stage.ctx
+}
+
+// RuntimeCheckpoint retains an active immutable generation for transactional
+// rollback. Provider objects remain live until the transaction is committed.
+type RuntimeCheckpoint struct {
+	snapshot *runtimeSnapshot
+}
+
+type runtimeContextKey struct{}
+type runtimeStageContextKey struct{}
+
+type runtimeContextValue struct {
+	snapshot *runtimeSnapshot
+	stage    *RuntimeStage
+}
+
+func (snapshot *runtimeSnapshot) resolver() *resolver.RuntimeState {
+	return snapshot.resolverState
+}
+
+func loadRuntimeSnapshot() *runtimeSnapshot {
+	return runtimeState.Load()
+}
+
+func loadRuntimeSnapshotForMetadata(metadata *C.Metadata) (*runtimeSnapshot, *RuntimeStage) {
+	if metadata != nil && metadata.Type == C.INNER && metadata.InboundContext != nil {
+		if stage, ok := metadata.InboundContext.Value(runtimeStageContextKey{}).(*RuntimeStage); ok && stage != nil {
+			if stagedRuntime.Load() == stage {
+				return stage.snapshot.Load(), stage
+			}
+			if activeBootstrap.Load() == stage {
+				return loadRuntimeSnapshot(), stage
+			}
+			return nil, stage
+		}
+	}
+	return loadRuntimeSnapshot(), nil
+}
+
+func inboundRuntimeContext(metadata *C.Metadata) context.Context {
+	if metadata != nil && metadata.InboundContext != nil {
+		return metadata.InboundContext
+	}
+	return context.Background()
+}
+
+func withRuntimeSnapshot(ctx context.Context, snapshot *runtimeSnapshot, stage *RuntimeStage) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(ctx, runtimeContextKey{}, runtimeContextValue{snapshot: snapshot, stage: stage})
+	if stage != nil {
+		ctx = dialer.WithDefaultOptions(ctx, snapshot.bootstrapInterface, snapshot.bootstrapRoutingMark)
+		return resolver.WithRuntimeStateLifecycle(ctx, snapshot.resolver(), stage.ctx)
+	}
+	return resolver.WithRuntimeState(ctx, snapshot.resolver()), func() {}
+}
+
+// WithRuntimeStage binds candidate bootstrap work to one exact staged
+// generation. Contextless INNER traffic always remains on the active runtime.
+func WithRuntimeStage(ctx context.Context, stage *RuntimeStage) context.Context {
+	if stage == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, runtimeStageContextKey{}, stage)
+}
+
+func runtimeSnapshotFromContext(ctx context.Context) (*runtimeSnapshot, *RuntimeStage) {
+	if ctx != nil {
+		if value, ok := ctx.Value(runtimeContextKey{}).(runtimeContextValue); ok && value.snapshot != nil {
+			return value.snapshot, value.stage
+		}
+	}
+	return loadRuntimeSnapshot(), nil
+}
+
+func updateRuntimeSnapshot(update func(*runtimeSnapshot)) {
+	runtimeMutationMu.Lock()
+	defer runtimeMutationMu.Unlock()
+	updateRuntimeSnapshotLocked(update)
+}
+
+func updateRuntimeSnapshotLocked(update func(*runtimeSnapshot)) {
+	for {
+		current := loadRuntimeSnapshot()
+		next := *current
+		update(&next)
+		next.generation = runtimeGeneration.Add(1)
+		next.allProxies.Generation = next.generation
+		if runtimeState.CompareAndSwap(current, &next) {
+			return
+		}
+	}
+}
+
+func cloneMap[K comparable, V any](source map[K]V) map[K]V {
+	cloned := make(map[K]V, len(source))
+	for key, value := range source {
+		cloned[key] = value
+	}
+	return cloned
+}
+
+func cloneSubRules(source map[string][]C.Rule) map[string][]C.Rule {
+	cloned := make(map[string][]C.Rule, len(source))
+	for name, rules := range source {
+		cloned[name] = append([]C.Rule(nil), rules...)
+	}
+	return cloned
+}
 
 type tunnel struct{}
 
@@ -115,23 +262,32 @@ func (t tunnel) NatTable() C.NatTable {
 }
 
 func (t tunnel) Proxies() map[string]C.Proxy {
-	return proxies
+	return cloneMap(loadRuntimeSnapshot().proxies)
 }
 
 func (t tunnel) Providers() map[string]P.ProxyProvider {
-	return providers
+	return cloneMap(loadRuntimeSnapshot().providers)
 }
 
 func (t tunnel) RuleProviders() map[string]P.RuleProvider {
-	return ruleProviders
+	return cloneMap(loadRuntimeSnapshot().ruleProviders)
 }
 
 func (t tunnel) RuleUpdateCallback() *utils.Callback[P.RuleProvider] {
 	return ruleUpdateCallback
 }
 
+// LookupProxyForContext keeps nested dialer-proxy lookup in the same runtime
+// generation selected by the owning connection.
+func (t tunnel) LookupProxyForContext(ctx context.Context, name string) (C.Proxy, bool) {
+	snapshot, _ := runtimeSnapshotFromContext(ctx)
+	proxy, ok := snapshot.proxies[name]
+	return proxy, ok
+}
+
 func OnSuspend() {
 	status.Store(Suspend)
+	defaultUDPFlowManager.cancelPending()
 }
 
 func OnInnerLoading() {
@@ -147,15 +303,15 @@ func Status() TunnelStatus {
 }
 
 func SetSniffing(b bool) {
-	if snifferDispatcher.Enable() {
-		configMux.Lock()
-		sniffingEnable = b
-		configMux.Unlock()
-	}
+	updateRuntimeSnapshot(func(snapshot *runtimeSnapshot) {
+		if snapshot.snifferDispatcher != nil && snapshot.snifferDispatcher.Enable() {
+			snapshot.sniffingEnable = b
+		}
+	})
 }
 
 func IsSniffing() bool {
-	return sniffingEnable
+	return loadRuntimeSnapshot().sniffingEnable
 }
 
 // TCPIn return fan-in queue
@@ -193,7 +349,7 @@ func NatTable() C.NatTable {
 
 // Rules return all rules
 func Rules() []C.Rule {
-	return rules
+	return append([]C.Rule(nil), loadRuntimeSnapshot().rules...)
 }
 
 func Listeners() map[string]C.InboundListener {
@@ -202,35 +358,41 @@ func Listeners() map[string]C.InboundListener {
 
 // UpdateRules handle update rules
 func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[string]P.RuleProvider) {
-	configMux.Lock()
-	rules = newRules
-	ruleProviders = rp
-	subRules = newSubRule
-	configMux.Unlock()
+	updateRuntimeSnapshot(func(snapshot *runtimeSnapshot) {
+		snapshot.rules = append([]C.Rule(nil), newRules...)
+		snapshot.ruleProviders = cloneMap(rp)
+		snapshot.subRules = cloneSubRules(newSubRule)
+	})
 }
 
 // Proxies return all proxies
 func Proxies() map[string]C.Proxy {
-	return proxies
+	return cloneMap(loadRuntimeSnapshot().proxies)
 }
 
 // Providers return all compatible providers
 func Providers() map[string]P.ProxyProvider {
-	return providers
+	return cloneMap(loadRuntimeSnapshot().providers)
 }
 
 // RuleProviders return all loaded rule providers
 func RuleProviders() map[string]P.RuleProvider {
-	return ruleProviders
+	return cloneMap(loadRuntimeSnapshot().ruleProviders)
+}
+
+func LookupProxy(name string) (C.Proxy, bool) {
+	proxy, ok := loadRuntimeSnapshot().proxies[name]
+	return proxy, ok
+}
+
+func LookupRuleProvider(name string) (P.RuleProvider, bool) {
+	provider, ok := loadRuntimeSnapshot().ruleProviders[name]
+	return provider, ok
 }
 
 // UpdateProxies handle update proxies
 func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
-	configMux.Lock()
-	proxies = newProxies
-	providers = newProviders
-	UpdateAllProxies(newProxies, newProviders)
-	configMux.Unlock()
+	updateProxyConfiguration(newProxies, newProviders)
 }
 
 func UpdateListeners(newListeners map[string]C.InboundListener) {
@@ -240,20 +402,226 @@ func UpdateListeners(newListeners map[string]C.InboundListener) {
 }
 
 func UpdateSniffer(dispatcher *sniffer.Dispatcher) {
-	configMux.Lock()
-	snifferDispatcher = dispatcher
-	sniffingEnable = dispatcher.Enable()
-	configMux.Unlock()
+	updateRuntimeSnapshot(func(snapshot *runtimeSnapshot) {
+		snapshot.snifferDispatcher = dispatcher
+		snapshot.sniffingEnable = dispatcher != nil && dispatcher.Enable()
+	})
 }
 
 // Mode return current mode
 func Mode() TunnelMode {
-	return mode
+	return loadRuntimeSnapshot().mode
 }
 
 // SetMode change the mode of tunnel
 func SetMode(m TunnelMode) {
-	mode = m
+	updateRuntimeSnapshot(func(snapshot *runtimeSnapshot) {
+		snapshot.mode = m
+	})
+}
+
+// SetDisableIPv6 atomically updates the active resolver generation and any
+// staged candidate so a concurrent config commit cannot lose the hot patch.
+func SetDisableIPv6(disabled bool) {
+	runtimeMutationMu.Lock()
+	defer runtimeMutationMu.Unlock()
+
+	current := runtimeState.Load()
+	next := *current
+	activeResolver := *current.resolverState
+	activeResolver.DisableIPv6 = disabled
+	frozen := resolver.FreezeRuntimeState(activeResolver)
+	next.resolverState = frozen
+	next.generation = runtimeGeneration.Add(1)
+	next.allProxies.Generation = next.generation
+	runtimeState.Store(&next)
+	resolver.DisableIPv6 = disabled
+	resolver.PublishRuntimeStatePointer(frozen)
+
+	if stage := stagedRuntime.Load(); stage != nil {
+		candidate := stage.snapshot.Load()
+		updated := *candidate
+		candidateResolver := *candidate.resolverState
+		candidateResolver.DisableIPv6 = disabled
+		updated.resolverState = resolver.FreezeRuntimeState(candidateResolver)
+		stage.snapshot.Store(&updated)
+	}
+}
+
+// PublishRuntime atomically installs one immutable routing generation.
+func PublishRuntime(mode TunnelMode, dispatcher *sniffer.Dispatcher, rules []C.Rule, subRules map[string][]C.Rule, proxies map[string]C.Proxy, providers map[string]P.ProxyProvider, ruleProviders map[string]P.RuleProvider, resolverState *resolver.RuntimeState) {
+	runtimeMutationMu.Lock()
+	defer runtimeMutationMu.Unlock()
+	if stage := stagedRuntime.Swap(nil); stage != nil {
+		stage.cancel()
+	}
+	if stage := activeBootstrap.Swap(nil); stage != nil {
+		stage.cancel()
+	}
+	runtimeState.Store(newRuntimeSnapshot(mode, dispatcher, rules, subRules, proxies, providers, ruleProviders, resolverState))
+}
+
+func newRuntimeSnapshot(mode TunnelMode, dispatcher *sniffer.Dispatcher, rules []C.Rule, subRules map[string][]C.Rule, proxies map[string]C.Proxy, providers map[string]P.ProxyProvider, ruleProviders map[string]P.RuleProvider, resolverState *resolver.RuntimeState, bootstrapDefaults ...BootstrapDefaults) *runtimeSnapshot {
+	proxiesSnapshot := cloneMap(proxies)
+	providersSnapshot := cloneMap(providers)
+	generation := runtimeGeneration.Add(1)
+	snapshot := &runtimeSnapshot{
+		generation:        generation,
+		mode:              mode,
+		sniffingEnable:    dispatcher != nil && dispatcher.Enable(),
+		snifferDispatcher: dispatcher,
+		rules:             append([]C.Rule(nil), rules...),
+		subRules:          cloneSubRules(subRules),
+		proxies:           proxiesSnapshot,
+		providers:         providersSnapshot,
+		ruleProviders:     cloneMap(ruleProviders),
+		resolverState:     resolverState,
+		allProxies:        buildProxySnapshot(proxiesSnapshot, providersSnapshot, generation),
+	}
+	if len(bootstrapDefaults) > 0 {
+		snapshot.bootstrapInterface = bootstrapDefaults[0].Interface
+		snapshot.bootstrapRoutingMark = bootstrapDefaults[0].RoutingMark
+	}
+	return snapshot
+}
+
+type BootstrapDefaults struct {
+	Interface   string
+	RoutingMark int
+}
+
+// StageRuntime publishes a candidate only to new INNER bootstrap work. Public
+// getters and ordinary traffic continue to observe the active snapshot.
+func StageRuntime(mode TunnelMode, dispatcher *sniffer.Dispatcher, rules []C.Rule, subRules map[string][]C.Rule, proxies map[string]C.Proxy, providers map[string]P.ProxyProvider, ruleProviders map[string]P.RuleProvider, resolverState *resolver.RuntimeState, bootstrapDefaults ...BootstrapDefaults) (*RuntimeStage, error) {
+	runtimeMutationMu.Lock()
+	defer runtimeMutationMu.Unlock()
+	if stagedRuntime.Load() != nil {
+		return nil, ErrRuntimeStageActive
+	}
+	stage := &RuntimeStage{}
+	stage.ctx, stage.cancel = context.WithCancel(context.Background())
+	stage.snapshot.Store(newRuntimeSnapshot(mode, dispatcher, rules, subRules, proxies, providers, ruleProviders, resolverState, bootstrapDefaults...))
+	if !stagedRuntime.CompareAndSwap(nil, stage) {
+		stage.cancel()
+		return nil, ErrRuntimeStageActive
+	}
+	return stage, nil
+}
+
+// PromoteRuntime atomically installs the exact candidate identified by stage.
+// A stale token cannot promote or clear a newer candidate.
+func PromoteRuntime(stage *RuntimeStage) bool {
+	return PromoteRuntimeWithCommit(stage, nil)
+}
+
+// PromoteRuntimeWithCommit publishes the complete runtime with one active
+// snapshot store, then runs a non-failing compatibility commit while the token
+// remains protected from concurrent mutation.
+func PromoteRuntimeWithCommit(stage *RuntimeStage, commit func(*resolver.RuntimeState)) bool {
+	promoted, _ := PromoteRuntimeWithCommitResult(stage, commit)
+	return promoted
+}
+
+// PromoteRuntimeWithCommitResult restores the previous runtime when a
+// compatibility publication panics. The candidate remains staged so its owner
+// can discard it through the normal transaction cleanup path.
+func PromoteRuntimeWithCommitResult(stage *RuntimeStage, commit func(*resolver.RuntimeState)) (promotedResult bool, err error) {
+	if stage == nil {
+		return false, nil
+	}
+	runtimeMutationMu.Lock()
+	defer runtimeMutationMu.Unlock()
+	if stagedRuntime.Load() != stage {
+		return false, nil
+	}
+	candidate := stage.snapshot.Load()
+	promoted := *candidate
+	promoted.generation = runtimeGeneration.Add(1)
+	promoted.allProxies = buildProxySnapshot(promoted.proxies, promoted.providers, promoted.generation)
+	if !stagedRuntime.CompareAndSwap(stage, nil) {
+		return false, nil
+	}
+	previousRuntime := runtimeState.Load()
+	runtimeState.Store(&promoted)
+	previousBootstrap := activeBootstrap.Swap(stage)
+	if commit != nil {
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					err = fmt.Errorf("runtime promotion callback panic: %v", recovered)
+				}
+			}()
+			commit(promoted.resolverState)
+		}()
+	}
+	if err != nil {
+		runtimeState.Store(previousRuntime)
+		activeBootstrap.Store(previousBootstrap)
+		if !stagedRuntime.CompareAndSwap(nil, stage) {
+			stage.cancel()
+			return false, errors.Join(err, errors.New("failed to restore staged runtime after promotion panic"))
+		}
+		return false, err
+	}
+	if previousBootstrap != nil {
+		previousBootstrap.cancel()
+	}
+	return true, nil
+}
+
+// DiscardRuntime removes only the identified candidate.
+func DiscardRuntime(stage *RuntimeStage) bool {
+	if stage == nil {
+		return false
+	}
+	runtimeMutationMu.Lock()
+	defer runtimeMutationMu.Unlock()
+	if !stagedRuntime.CompareAndSwap(stage, nil) {
+		return false
+	}
+	stage.cancel()
+	return true
+}
+
+// CancelRuntimeBootstrap terminates staged and detached bootstrap work. It is
+// used when the runtime is discarded or stopped.
+func CancelRuntimeBootstrap() {
+	runtimeMutationMu.Lock()
+	defer runtimeMutationMu.Unlock()
+	if stage := stagedRuntime.Swap(nil); stage != nil {
+		stage.cancel()
+	}
+	if stage := activeBootstrap.Swap(nil); stage != nil {
+		stage.cancel()
+	}
+}
+
+func CaptureRuntimeCheckpoint() *RuntimeCheckpoint {
+	runtimeMutationMu.Lock()
+	defer runtimeMutationMu.Unlock()
+	return &RuntimeCheckpoint{snapshot: runtimeState.Load()}
+}
+
+func RestoreRuntimeCheckpoint(checkpoint *RuntimeCheckpoint, commit func()) bool {
+	if checkpoint == nil || checkpoint.snapshot == nil {
+		return false
+	}
+	runtimeMutationMu.Lock()
+	defer runtimeMutationMu.Unlock()
+	if stage := stagedRuntime.Swap(nil); stage != nil {
+		stage.cancel()
+	}
+	if stage := activeBootstrap.Swap(nil); stage != nil {
+		stage.cancel()
+	}
+	restored := *checkpoint.snapshot
+	restored.generation = runtimeGeneration.Add(1)
+	restored.allProxies = buildProxySnapshot(restored.proxies, restored.providers, restored.generation)
+	runtimeState.Store(&restored)
+	if commit != nil {
+		commit()
+	}
+	return true
 }
 
 func FindProcessMode() process.FindProcessMode {
@@ -266,9 +634,13 @@ func SetFindProcessMode(mode process.FindProcessMode) {
 	findProcessMode.Store(mode)
 }
 
-func isHandle(t C.Type) bool {
-	status := status.Load()
-	return status == Running || (status == Inner && t == C.INNER)
+func isHandle(metadata *C.Metadata) bool {
+	if metadata != nil && metadata.Type == C.INNER && metadata.InboundContext != nil {
+		if stage, ok := metadata.InboundContext.Value(runtimeStageContextKey{}).(*RuntimeStage); ok && stage != nil {
+			return stagedRuntime.Load() == stage || activeBootstrap.Load() == stage
+		}
+	}
+	return status.Load() == Running
 }
 
 func fixMetadata(metadata *C.Metadata) {
@@ -281,31 +653,35 @@ func fixMetadata(metadata *C.Metadata) {
 	}
 }
 
-func needLookupIP(metadata *C.Metadata) bool {
-	return resolver.MappingEnabled() && metadata.Host == "" && metadata.DstIP.IsValid()
+func needLookupIP(metadata *C.Metadata, state *resolver.RuntimeState) bool {
+	return state.MappingEnabled() && metadata.Host == "" && metadata.DstIP.IsValid()
 }
 
 func preHandleMetadata(metadata *C.Metadata) error {
+	return preHandleMetadataWithResolver(metadata, resolver.RuntimeSnapshot())
+}
+
+func preHandleMetadataWithResolver(metadata *C.Metadata, state *resolver.RuntimeState) error {
 	// preprocess enhanced-mode metadata
-	if needLookupIP(metadata) {
-		host, exist := resolver.FindHostByIP(metadata.DstIP)
+	if needLookupIP(metadata, state) {
+		host, exist := state.FindHostByIP(metadata.DstIP)
 		if exist {
 			metadata.Host = host
 			metadata.DNSMode = C.DNSMapping
-			if resolver.IsFakeIP(metadata.DstIP) {
+			if state.IsFakeIP(metadata.DstIP) {
 				// only clear dstIP if it is confirmed to be a fake IP
 				metadata.DstIP = netip.Addr{}
 				metadata.DNSMode = C.DNSFakeIP
-			} else if node, ok := resolver.DefaultHosts.Search(host, false); ok {
+			} else if node, ok := state.SearchHost(host, false); ok {
 				// redir-host should lookup the hosts
 				metadata.DstIP, _ = node.RandIP()
 			} else if node != nil && node.IsDomain {
 				metadata.Host = node.Domain
 			}
-		} else if resolver.IsFakeIP(metadata.DstIP) {
+		} else if state.IsFakeIP(metadata.DstIP) {
 			return fmt.Errorf("fake DNS record %s missing", metadata.DstIP)
 		}
-	} else if node, ok := resolver.DefaultHosts.Search(metadata.Host, true); ok {
+	} else if node, ok := state.SearchHost(metadata.Host, true); ok {
 		// try use domain mapping
 		metadata.Host = node.Domain
 	}
@@ -314,12 +690,22 @@ func preHandleMetadata(metadata *C.Metadata) error {
 }
 
 func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
-	// One RLock snapshot for proxies + rules so match never holds configMux
-	// across DNS / process lookups (which can be tens of ms).
-	configMux.RLock()
-	proxyMap := proxies
-	ruleList := getRules(metadata)
-	configMux.RUnlock()
+	snapshot := loadRuntimeSnapshot()
+	ctx, cancel := withRuntimeSnapshot(context.Background(), snapshot, nil)
+	defer cancel()
+	return resolveMetadataWithSnapshotContext(ctx, metadata, snapshot)
+}
+
+func resolveMetadataWithSnapshot(metadata *C.Metadata, snapshot *runtimeSnapshot) (proxy C.Proxy, rule C.Rule, err error) {
+	ctx, cancel := withRuntimeSnapshot(context.Background(), snapshot, nil)
+	defer cancel()
+	return resolveMetadataWithSnapshotContext(ctx, metadata, snapshot)
+}
+
+func resolveMetadataWithSnapshotContext(ctx context.Context, metadata *C.Metadata, snapshot *runtimeSnapshot) (proxy C.Proxy, rule C.Rule, err error) {
+	proxyMap := snapshot.proxies
+	ruleList := getRules(snapshot, metadata)
+	resolverState := snapshot.resolver()
 
 	if metadata.SpecialProxy != "" {
 		var exist bool
@@ -334,17 +720,21 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		attemptProcessLookup = metadata.Type != C.INNER
 	)
 
-	if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
+	if node, ok := resolverState.SearchHost(metadata.Host, false); ok {
 		metadata.DstIP, _ = node.RandIP()
 		resolved = true
 	}
 
 	helper := C.RuleMatchHelper{
+		LookupRuleProvider: func(name string) (C.RuleProviderMatcher, bool) {
+			provider, ok := snapshot.ruleProviders[name]
+			return provider, ok
+		},
 		ResolveIP: func() {
 			if !resolved && metadata.Host != "" && !metadata.Resolved() {
-				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+				ctx, cancel := context.WithTimeout(ctx, resolver.DefaultDNSTimeout)
 				defer cancel()
-				ip, err := resolver.ResolveIP(ctx, metadata.Host)
+				ip, err := resolverState.ResolveIP(ctx, metadata.Host)
 				if err != nil {
 					log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
 				} else {
@@ -404,7 +794,7 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		helper.FindProcess = nil
 	}
 
-	switch mode {
+	switch snapshot.mode {
 	case Direct:
 		proxy = proxyMap["DIRECT"]
 	case Global:
@@ -424,12 +814,13 @@ func processUDP(queue chan C.PacketAdapter) {
 }
 
 func handleUDPConn(packet C.PacketAdapter) {
-	if !isHandle(packet.Metadata().Type) {
+	if !isHandle(packet.Metadata()) {
 		packet.Drop()
 		return
 	}
 
 	metadata := packet.Metadata()
+	snapshot, stage := loadRuntimeSnapshotForMetadata(metadata)
 	if !metadata.Valid() {
 		packet.Drop()
 		log.Warnln("[Metadata] not valid: %#v", metadata)
@@ -437,40 +828,48 @@ func handleUDPConn(packet C.PacketAdapter) {
 	}
 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
 
-	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
+	if err := preHandleMetadataWithResolver(metadata.Clone(), snapshot.resolver()); err != nil { // precheck without modify metadata
 		packet.Drop()
 		log.Debugln("[Metadata PreHandle] error: %s", err)
 		return
 	}
 
 	key := packet.Key()
-	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
+	sender, flow, loaded := defaultUDPFlowManager.getOrCreate(key, func() C.PacketSender {
 		sender := newPacketSender()
-		if sniffingEnable && snifferDispatcher.Enable() {
-			return snifferDispatcher.UDPSniff(packet, sender)
+		if snapshot.sniffingEnable && snapshot.snifferDispatcher != nil && snapshot.snifferDispatcher.Enable() {
+			return snapshot.snifferDispatcher.UDPSniff(packet, sender)
 		}
 		return sender
 	})
+	if sender == nil {
+		packet.Drop()
+		return
+	}
 	if !loaded {
-		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
+		dial := func(flowCtx context.Context) error {
+			runtimeCtx, runtimeCancel := withRuntimeSnapshot(inboundRuntimeContext(metadata), snapshot, stage)
+			stopFlowCancel := context.AfterFunc(flowCtx, runtimeCancel)
+			defer stopFlowCancel()
+			defer runtimeCancel()
 			originMetadata := metadata  // save origin metadata
 			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
 
 			if err := sender.DoSniff(metadata); err != nil {
 				log.Warnln("[UDP] DoSniff error: %s", err.Error())
-				return nil, nil, err
+				return err
 			}
 
-			_ = preHandleMetadata(metadata) // error was pre-checked
+			_ = preHandleMetadataWithResolver(metadata, snapshot.resolver()) // error was pre-checked
 
-			proxy, rule, err := resolveMetadata(metadata)
+			proxy, rule, err := resolveMetadataWithSnapshotContext(runtimeCtx, metadata, snapshot)
 			if err != nil {
 				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
-				return nil, nil, err
+				return err
 			}
 
 			dialMetadata := metadata.Pure()
-			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
+			ctx, cancel := context.WithTimeout(runtimeCtx, C.DefaultUDPTimeout)
 			defer cancel()
 			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
 				return proxy.ListenPacketContext(ctx, dialMetadata)
@@ -478,35 +877,33 @@ func handleUDPConn(packet C.PacketAdapter) {
 				logMetadataErr(metadata, rule, proxy, err)
 			})
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
-			logMetadata(metadata, rule, rawPc)
+			logMetadata(metadata, rule, rawPc, snapshot.mode)
 
 			pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
+			if !flow.markEstablished() {
+				_ = pc.Close()
+				return context.Canceled
+			}
+			defer pc.Close()
 
 			sender.AddMapping(originMetadata, dialMetadata)
 			oAddrPort := dialMetadata.AddrPort()
 			writeBackProxy := nat.NewWriteBackProxy(packet)
 
-			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
-			return pc, writeBackProxy, nil
+			go handleUDPToLocal(writeBackProxy, pc, flow, oAddrPort)
+			sender.Process(pc, writeBackProxy)
+			return nil
 		}
 
-		go func() {
-			pc, proxy, err := dial()
-			if err != nil {
-				sender.Close()
-				natTable.Delete(key)
-				return
-			}
-			sender.Process(pc, proxy)
-		}()
+		go flow.run(dial)
 	}
 	sender.Send(packet) // nonblocking
 }
 
 func handleTCPConn(connCtx C.ConnContext) {
-	if !isHandle(connCtx.Metadata().Type) {
+	if !isHandle(connCtx.Metadata()) {
 		_ = connCtx.Conn().Close()
 		return
 	}
@@ -516,6 +913,9 @@ func handleTCPConn(connCtx C.ConnContext) {
 	}(connCtx.Conn())
 
 	metadata := connCtx.Metadata()
+	snapshot, stage := loadRuntimeSnapshotForMetadata(metadata)
+	runtimeCtx, runtimeCancel := withRuntimeSnapshot(inboundRuntimeContext(metadata), snapshot, stage)
+	defer runtimeCancel()
 	if !metadata.Valid() {
 		log.Warnln("[Metadata] not valid: %#v", metadata)
 		return
@@ -523,17 +923,17 @@ func handleTCPConn(connCtx C.ConnContext) {
 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
 
 	preHandleFailed := false
-	if err := preHandleMetadata(metadata); err != nil {
+	if err := preHandleMetadataWithResolver(metadata, snapshot.resolver()); err != nil {
 		log.Debugln("[Metadata PreHandle] error: %s", err)
 		preHandleFailed = true
 	}
 
 	conn := connCtx.Conn()
 	conn.ResetPeeked() // reset before sniffer
-	if sniffingEnable && snifferDispatcher.Enable() {
+	if snapshot.sniffingEnable && snapshot.snifferDispatcher != nil && snapshot.snifferDispatcher.Enable() {
 		// Try to sniff a domain when `preHandleMetadata` failed, this is usually
 		// caused by a "Fake DNS record missing" error when enhanced-mode is fake-ip.
-		if snifferDispatcher.TCPSniff(conn, metadata) {
+		if snapshot.snifferDispatcher.TCPSniff(conn, metadata) {
 			// we now have a domain name
 			preHandleFailed = false
 		}
@@ -557,7 +957,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 		}()
 	}
 
-	proxy, rule, err := resolveMetadata(metadata)
+	proxy, rule, err := resolveMetadataWithSnapshotContext(runtimeCtx, metadata, snapshot)
 	if err != nil {
 		log.Warnln("[Metadata] parse failed: %s", err.Error())
 		return
@@ -565,8 +965,8 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	dialMetadata := metadata
 	if len(metadata.Host) > 0 {
-		if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
-			if dstIp, _ := node.RandIP(); !resolver.IsFakeIP(dstIp) {
+		if node, ok := snapshot.resolver().SearchHost(metadata.Host, false); ok {
+			if dstIp, _ := node.RandIP(); !snapshot.resolver().IsFakeIP(dstIp) {
 				dialMetadata.DstIP = dstIp
 				dialMetadata.DNSMode = C.DNSHosts
 				dialMetadata = dialMetadata.Pure()
@@ -577,7 +977,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	var peekBytes []byte
 	var peekLen int
 
-	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
+	ctx, cancel := context.WithTimeout(runtimeCtx, C.DefaultTCPTimeout)
 	defer cancel()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
@@ -616,7 +1016,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	if err != nil {
 		return
 	}
-	logMetadata(metadata, rule, remoteConn)
+	logMetadata(metadata, rule, remoteConn, snapshot.mode)
 
 	remoteConn = statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, metadata, rule, int64(peekLen), 0, true)
 	defer func(remoteConn C.Conn) {
@@ -649,7 +1049,7 @@ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err
 	}
 }
 
-func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection, mode TunnelMode) {
 	// Infoln already level-gates; still avoid building chain strings when silent.
 	if log.Level() > log.INFO {
 		return
@@ -710,14 +1110,13 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper, proxyMap map[string]C
 	return nil, nil, errors.New("DIRECT proxy not found")
 }
 
-func getRules(metadata *C.Metadata) []C.Rule {
-	// Caller must hold configMux (or use a snapshot). Avoid debug spam on hot path.
+func getRules(snapshot *runtimeSnapshot, metadata *C.Metadata) []C.Rule {
 	if metadata.SpecialRules != "" {
-		if sr, ok := subRules[metadata.SpecialRules]; ok {
+		if sr, ok := snapshot.subRules[metadata.SpecialRules]; ok {
 			return sr
 		}
 	}
-	return rules
+	return snapshot.rules
 }
 
 func shouldStopRetry(err error) bool {

@@ -153,6 +153,7 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 	}
 
 	tlsConfig, err := ca.GetTLSConfig(ca.Option{
+		CertPool: option.CertPool,
 		TLSConfig: &tls.Config{
 			ServerName:         serverName,
 			InsecureSkipVerify: option.SkipCertVerify,

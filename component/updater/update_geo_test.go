@@ -2,15 +2,179 @@ package updater
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
 )
 
-func TestDownloadGeoResourceUnchangedRecordsFreshnessWithoutData(t *testing.T) {
+func TestRunGeoUpdateTasksSerially(t *testing.T) {
+	originalCollect := collectGeoGarbage
+	var collections atomic.Int32
+	collectGeoGarbage = func() { collections.Add(1) }
+	t.Cleanup(func() { collectGeoGarbage = originalCollect })
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	updates := make([]func(context.Context) error, 3)
+	for i := range updates {
+		updates[i] = func(context.Context) error {
+			current := active.Add(1)
+			for {
+				maximum := maxActive.Load()
+				if current <= maximum || maxActive.CompareAndSwap(maximum, current) {
+					break
+				}
+			}
+			time.Sleep(time.Millisecond)
+			active.Add(-1)
+			return nil
+		}
+	}
+	if err := runGeoUpdateTasks(context.Background(), updates); err != nil {
+		t.Fatal(err)
+	}
+	if maximum := maxActive.Load(); maximum != 1 {
+		t.Fatalf("concurrent GEO payloads = %d, want 1", maximum)
+	}
+	if got := collections.Load(); got != int32(len(updates)-1) {
+		t.Fatalf("garbage collections = %d, want %d", got, len(updates)-1)
+	}
+}
+
+func TestSingleGeoUpdateDoesNotForceGarbageCollection(t *testing.T) {
+	originalCollect := collectGeoGarbage
+	var collections atomic.Int32
+	collectGeoGarbage = func() { collections.Add(1) }
+	t.Cleanup(func() { collectGeoGarbage = originalCollect })
+	updates := []func(context.Context) error{
+		func(context.Context) error { return nil },
+	}
+	if err := runGeoUpdateTasks(context.Background(), updates); err != nil {
+		t.Fatal(err)
+	}
+	if got := collections.Load(); got != 0 {
+		t.Fatalf("garbage collections = %d, want 0", got)
+	}
+}
+
+func TestGeoUpdateFailureDoesNotStarveLaterResources(t *testing.T) {
+	originalCollect := collectGeoGarbage
+	collectGeoGarbage = func() {}
+	t.Cleanup(func() { collectGeoGarbage = originalCollect })
+	firstErr := errors.New("MMDB failed")
+	secondErr := errors.New("ASN failed")
+	var calls atomic.Int32
+	updates := []func(context.Context) error{
+		func(context.Context) error {
+			calls.Add(1)
+			return firstErr
+		},
+		func(context.Context) error {
+			calls.Add(1)
+			return secondErr
+		},
+		func(context.Context) error {
+			calls.Add(1)
+			return nil
+		},
+	}
+	err := runGeoUpdateTasks(context.Background(), updates)
+	if calls.Load() != int32(len(updates)) {
+		t.Fatalf("GEO update calls = %d, want %d", calls.Load(), len(updates))
+	}
+	if !errors.Is(err, firstErr) || !errors.Is(err, secondErr) {
+		t.Fatalf("aggregated error = %v", err)
+	}
+}
+
+func TestGeoUpdateCancellationStopsLaterResources(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls atomic.Int32
+	updates := []func(context.Context) error{
+		func(context.Context) error {
+			calls.Add(1)
+			cancel()
+			return context.Canceled
+		},
+		func(context.Context) error {
+			calls.Add(1)
+			return nil
+		},
+	}
+	err := runGeoUpdateTasks(ctx, updates)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled update error = %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("GEO update calls after cancellation = %d", calls.Load())
+	}
+}
+
+func TestReadGeoResourceToMemoryUsesExactPayloadBuffer(t *testing.T) {
+	payload := make([]byte, 1<<20)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "geo.dat")
+
+	data, _, err := readGeoResourceToMemory(context.Background(), server.URL, path, utils.HashType{}, int64(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != len(payload) || cap(data) != len(payload) {
+		t.Fatalf("payload len/cap = %d/%d, want %d/%d", len(data), cap(data), len(payload), len(payload))
+	}
+}
+
+func TestReadGeoResourceCancellationRemovesTemporaryFile(t *testing.T) {
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		flusher, _ := w.(http.Flusher)
+		chunk := make([]byte, 64<<10)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+				_, _ = w.Write(chunk)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}
+	}))
+	defer server.Close()
+	directory := t.TempDir()
+	path := filepath.Join(directory, "geo.dat")
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := readGeoResourceToMemory(ctx, server.URL, path, utils.HashType{}, 64<<20)
+		result <- err
+	}()
+	<-started
+	cancel()
+	if err := <-result; err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled download error = %v", err)
+	}
+	files, err := filepath.Glob(filepath.Join(directory, ".geo.dat.download-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 0 {
+		t.Fatalf("temporary GEO files remain: %v", files)
+	}
+}
+
+func TestDownloadGeoResourceUnchangedDefersFreshnessPublication(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "geo.mmdb")
 	data := []byte("existing database")
 	if err := os.WriteFile(path, data, 0o644); err != nil {
@@ -29,7 +193,7 @@ func TestDownloadGeoResourceUnchangedRecordsFreshnessWithoutData(t *testing.T) {
 		if !oldHash.IsValid() {
 			t.Fatal("old hash was not calculated")
 		}
-		if readLimit != 1025 {
+		if readLimit != 1024 {
 			t.Fatalf("read limit = %d", readLimit)
 		}
 		// HTTPVehicle uses this shape for a valid 304 response.
@@ -48,8 +212,8 @@ func TestDownloadGeoResourceUnchangedRecordsFreshnessWithoutData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.ModTime().After(oldTime) {
-		t.Fatalf("freshness time was not advanced: %s", info.ModTime())
+	if !info.ModTime().Equal(oldTime) {
+		t.Fatalf("download phase published freshness before generation validation: %s", info.ModTime())
 	}
 	stored, err := os.ReadFile(path)
 	if err != nil || string(stored) != string(data) {

@@ -174,6 +174,7 @@ func NewSocks5(option Socks5Option) (*Socks5, error) {
 	if option.TLS {
 		var err error
 		tlsConfig, err = ca.GetTLSConfig(ca.Option{
+			CertPool: option.CertPool,
 			TLSConfig: &tls.Config{
 				InsecureSkipVerify: option.SkipCertVerify,
 				ServerName:         option.Server,

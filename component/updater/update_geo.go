@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -16,10 +17,7 @@ import (
 	_ "github.com/metacubex/mihomo/component/geodata/standard"
 	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/resource"
-	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
-
-	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -61,21 +59,24 @@ func updateMMDB(ctx context.Context) (err error) {
 	var skipped bool
 	defer func() { sendGeoUpdateStatus("MMDB", false, skipped, err) }()
 
-	path := C.Path.MMDB()
-	data, skipped, err := downloadGeoResource(ctx, geodata.MmdbUrl(), path, maxMMDBDownloadSize)
+	runtime := geodata.ActiveRuntime()
+	resourceInfo, err := runtime.Resource("MMDB")
+	if err != nil {
+		return err
+	}
+	data, skipped, err := downloadGeoResource(ctx, resourceInfo.URL, resourceInfo.Path, maxMMDBDownloadSize)
 	if err != nil {
 		return fmt.Errorf("can't download MMDB database file: %w", err)
 	}
 	if skipped {
-		return nil
+		return runtime.RecordFreshness(ctx, "MMDB", resourceInfo.Generation, resourceInfo.Publication, time.Now())
 	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	if err = mmdb.ReplaceIP(data); err != nil {
+	update, err := runtime.PrepareUpdate(ctx, "MMDB", data)
+	if err != nil {
 		return fmt.Errorf("can't save MMDB database file: %w", err)
 	}
-	return nil
+	defer update.Rollback()
+	return update.Commit(ctx)
 }
 
 func UpdateASN() (err error) {
@@ -87,21 +88,24 @@ func updateASN(ctx context.Context) (err error) {
 	var skipped bool
 	defer func() { sendGeoUpdateStatus("ASN", false, skipped, err) }()
 
-	path := C.Path.ASN()
-	data, skipped, err := downloadGeoResource(ctx, geodata.ASNUrl(), path, maxASNDownloadSize)
+	runtime := geodata.ActiveRuntime()
+	resourceInfo, err := runtime.Resource("ASN")
+	if err != nil {
+		return err
+	}
+	data, skipped, err := downloadGeoResource(ctx, resourceInfo.URL, resourceInfo.Path, maxASNDownloadSize)
 	if err != nil {
 		return fmt.Errorf("can't download ASN database file: %w", err)
 	}
 	if skipped {
-		return nil
+		return runtime.RecordFreshness(ctx, "ASN", resourceInfo.Generation, resourceInfo.Publication, time.Now())
 	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	if err = mmdb.ReplaceASN(data); err != nil {
+	update, err := runtime.PrepareUpdate(ctx, "ASN", data)
+	if err != nil {
 		return fmt.Errorf("can't save ASN database file: %w", err)
 	}
-	return nil
+	defer update.Rollback()
+	return update.Commit(ctx)
 }
 
 func UpdateGeoIp() (err error) {
@@ -113,30 +117,24 @@ func updateGeoIP(ctx context.Context) (err error) {
 	var skipped bool
 	defer func() { sendGeoUpdateStatus("GEOIP", false, skipped, err) }()
 
-	geoLoader, err := geodata.GetGeoDataLoader("standard")
-
-	path := C.Path.GeoIP()
-	data, skipped, err := downloadGeoResource(ctx, geodata.GeoIpUrl(), path, maxGeoIPDownloadSize)
+	runtime := geodata.ActiveRuntime()
+	resourceInfo, err := runtime.Resource("GEOIP")
+	if err != nil {
+		return err
+	}
+	data, skipped, err := downloadGeoResource(ctx, resourceInfo.URL, resourceInfo.Path, maxGeoIPDownloadSize)
 	if err != nil {
 		return fmt.Errorf("can't download GeoIP database file: %w", err)
 	}
 	if skipped {
-		return nil
+		return runtime.RecordFreshness(ctx, "GEOIP", resourceInfo.Generation, resourceInfo.Publication, time.Now())
 	}
-
-	if _, err = geoLoader.LoadIPByBytes(data, "cn"); err != nil {
-		return fmt.Errorf("invalid GeoIP database file: %s", err)
-	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-
-	defer geodata.ClearGeoIPCache()
-	vehicle := resource.NewHTTPVehicle(geodata.GeoIpUrl(), path, "", nil, defaultHttpTimeout, maxGeoIPDownloadSize+1)
-	if err = vehicle.Write(data); err != nil {
+	update, err := runtime.PrepareUpdate(ctx, "GEOIP", data)
+	if err != nil {
 		return fmt.Errorf("can't save GeoIP database file: %w", err)
 	}
-	return nil
+	defer update.Rollback()
+	return update.Commit(ctx)
 }
 
 func UpdateGeoSite() (err error) {
@@ -148,59 +146,81 @@ func updateGeoSite(ctx context.Context) (err error) {
 	var skipped bool
 	defer func() { sendGeoUpdateStatus("GEOSITE", false, skipped, err) }()
 
-	geoLoader, err := geodata.GetGeoDataLoader("standard")
-
-	path := C.Path.GeoSite()
-	data, skipped, err := downloadGeoResource(ctx, geodata.GeoSiteUrl(), path, maxGeoSiteDownloadSize)
+	runtime := geodata.ActiveRuntime()
+	resourceInfo, err := runtime.Resource("GEOSITE")
+	if err != nil {
+		return err
+	}
+	data, skipped, err := downloadGeoResource(ctx, resourceInfo.URL, resourceInfo.Path, maxGeoSiteDownloadSize)
 	if err != nil {
 		return fmt.Errorf("can't download GeoSite database file: %w", err)
 	}
 	if skipped {
-		return nil
+		return runtime.RecordFreshness(ctx, "GEOSITE", resourceInfo.Generation, resourceInfo.Publication, time.Now())
 	}
-
-	if _, err = geoLoader.LoadSiteByBytes(data, "cn"); err != nil {
-		return fmt.Errorf("invalid GeoSite database file: %s", err)
-	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-
-	defer geodata.ClearGeoSiteCache()
-	vehicle := resource.NewHTTPVehicle(geodata.GeoSiteUrl(), path, "", nil, defaultHttpTimeout, maxGeoSiteDownloadSize+1)
-	if err = vehicle.Write(data); err != nil {
+	update, err := runtime.PrepareUpdate(ctx, "GEOSITE", data)
+	if err != nil {
 		return fmt.Errorf("can't save GeoSite database file: %w", err)
 	}
-	return nil
+	defer update.Rollback()
+	return update.Commit(ctx)
 }
 
 func updateGeoDatabases(ctx context.Context) error {
-	defer runtime.GC()
-
-	b, ctx := errgroup.WithContext(ctx)
-
-	if geodata.GeoIpEnable() {
-		if geodata.GeodataMode() {
-			b.Go(func() error { return updateGeoIP(ctx) })
+	updates := make([]func(context.Context) error, 0, 3)
+	runtime := geodata.ActiveRuntime()
+	if runtime.GeoIPEnabled() {
+		if runtime.Mode() {
+			updates = append(updates, updateGeoIP)
 		} else {
-			b.Go(func() error { return updateMMDB(ctx) })
+			updates = append(updates, updateMMDB)
 		}
 	}
 
-	if geodata.ASNEnable() {
-		b.Go(func() error { return updateASN(ctx) })
+	if runtime.ASNEnabled() {
+		updates = append(updates, updateASN)
 	}
 
-	if geodata.GeoSiteEnable() {
-		b.Go(func() error { return updateGeoSite(ctx) })
+	if runtime.GeoSiteEnabled() {
+		updates = append(updates, updateGeoSite)
 	}
 
-	return b.Wait()
+	return runGeoUpdateTasks(ctx, updates)
+}
+
+var collectGeoGarbage = runtime.GC
+
+func runGeoUpdateTasks(ctx context.Context, updates []func(context.Context) error) error {
+	var updateErr error
+	for index, update := range updates {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(updateErr, err)
+		}
+		if err := update(ctx); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return errors.Join(updateErr, err)
+			}
+			updateErr = errors.Join(updateErr, err)
+		}
+		if index < len(updates)-1 {
+			// GEO payloads can be hundreds of MiB. Reclaim the completed
+			// parse buffer before allocating the next resource's buffer.
+			collectGeoGarbage()
+		}
+	}
+	return updateErr
 }
 
 var ErrGetDatabaseUpdateSkip = errors.New("GEO database is updating, skip")
 
 func UpdateGeoResource(geoType string) error {
+	return UpdateGeoResourceContext(context.Background(), geoType)
+}
+
+func UpdateGeoResourceContext(ctx context.Context, geoType string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !beginGeoUpdate() {
 		return ErrGetDatabaseUpdateSkip
 	}
@@ -208,20 +228,28 @@ func UpdateGeoResource(geoType string) error {
 
 	switch geoType {
 	case "MMDB":
-		return UpdateMMDB()
+		return updateMMDB(ctx)
 	case "ASN":
-		return UpdateASN()
+		return updateASN(ctx)
 	case "GEOIP":
-		return UpdateGeoIp()
+		return updateGeoIP(ctx)
 	case "GEOSITE":
-		return UpdateGeoSite()
+		return updateGeoSite(ctx)
 	default:
 		return fmt.Errorf("unsupported GEO resource type %q", geoType)
 	}
 }
 
+func InvalidateGeoUpdates() {
+	geodata.InvalidateUpdates()
+}
+
 func UpdateGeoDatabases() error {
-	return updateGeoDatabasesWithContext(context.Background())
+	return UpdateGeoDatabasesContext(context.Background())
+}
+
+func UpdateGeoDatabasesContext(ctx context.Context) error {
+	return updateGeoDatabasesWithContext(ctx)
 }
 
 func updateGeoDatabasesWithContext(ctx context.Context) error {
@@ -255,7 +283,7 @@ func downloadGeoResource(ctx context.Context, url, path string, maxSize int64) (
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, false, err
 	}
-	data, hash, err := readGeoResource(ctx, url, path, oldHash, maxSize+1)
+	data, hash, err := readGeoResource(ctx, url, path, oldHash, maxSize)
 	if err != nil {
 		return nil, false, err
 	}
@@ -263,10 +291,6 @@ func downloadGeoResource(ctx context.Context, url, path string, maxSize int64) (
 		return nil, false, fmt.Errorf("download exceeds %d byte limit", maxSize)
 	}
 	if oldHash.IsValid() && oldHash.Equal(hash) {
-		now := time.Now()
-		if err := os.Chtimes(path, now, now); err != nil {
-			return nil, false, fmt.Errorf("record successful GEO check: %w", err)
-		}
 		return nil, true, nil
 	}
 	if len(data) == 0 {
@@ -275,9 +299,49 @@ func downloadGeoResource(ctx context.Context, url, path string, maxSize int64) (
 	return data, false, nil
 }
 
-var readGeoResource = func(ctx context.Context, url, path string, oldHash utils.HashType, readLimit int64) ([]byte, utils.HashType, error) {
+var readGeoResource = readGeoResourceToMemory
+
+func readGeoResourceToMemory(ctx context.Context, url, path string, oldHash utils.HashType, readLimit int64) ([]byte, utils.HashType, error) {
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		return nil, utils.HashType{}, err
+	}
+	temp, err := os.CreateTemp(directory, "."+filepath.Base(path)+".download-*")
+	if err != nil {
+		return nil, utils.HashType{}, err
+	}
+	tempPath := temp.Name()
+	defer func() {
+		_ = temp.Close()
+		_ = os.Remove(tempPath)
+	}()
+
 	vehicle := resource.NewHTTPVehicle(url, path, "", nil, defaultHttpTimeout, readLimit)
-	return vehicle.Read(ctx, oldHash)
+	hash, unchanged, err := vehicle.ReadTo(ctx, oldHash, temp)
+	if err != nil {
+		return nil, utils.HashType{}, err
+	}
+	if unchanged {
+		return nil, hash, nil
+	}
+	if err := temp.Sync(); err != nil {
+		return nil, utils.HashType{}, err
+	}
+	info, err := temp.Stat()
+	if err != nil {
+		return nil, utils.HashType{}, err
+	}
+	if info.Size() > readLimit {
+		return nil, utils.HashType{}, fmt.Errorf("download exceeds %d byte limit", readLimit)
+	}
+	if _, err := temp.Seek(0, io.SeekStart); err != nil {
+		return nil, utils.HashType{}, err
+	}
+	data := make([]byte, int(info.Size()))
+	if _, err := io.ReadFull(temp, data); err != nil {
+		return nil, utils.HashType{}, err
+	}
+	return data, hash, nil
 }
 
 func hashFile(path string, maxSize int64) (utils.HashType, error) {
@@ -311,18 +375,19 @@ var geoUpdatePaths = enabledGeoUpdatePaths
 
 func enabledGeoUpdatePaths() []string {
 	paths := make([]string, 0, 3)
-	if geodata.GeoIpEnable() {
-		if geodata.GeodataMode() {
-			paths = append(paths, C.Path.GeoIP())
-		} else {
-			paths = append(paths, C.Path.MMDB())
-		}
+	runtime := geodata.ActiveRuntime()
+	geoIPType := "MMDB"
+	if runtime.Mode() {
+		geoIPType = "GEOIP"
 	}
-	if geodata.ASNEnable() {
-		paths = append(paths, C.Path.ASN())
+	if resourceInfo, err := runtime.Resource(geoIPType); err == nil && resourceInfo.Enabled {
+		paths = append(paths, resourceInfo.Path)
 	}
-	if geodata.GeoSiteEnable() {
-		paths = append(paths, C.Path.GeoSite())
+	if resourceInfo, err := runtime.Resource("ASN"); err == nil && resourceInfo.Enabled {
+		paths = append(paths, resourceInfo.Path)
+	}
+	if resourceInfo, err := runtime.Resource("GEOSITE"); err == nil && resourceInfo.Enabled {
+		paths = append(paths, resourceInfo.Path)
 	}
 	return paths
 }

@@ -59,7 +59,7 @@ func (s *Selector) MarshalJSON() ([]byte, error) {
 	// When testurl is the default value
 	// do not append a value to ensure that the web dashboard follows the settings of the dashboard
 	var url string
-	if s.testUrl != C.DefaultTestURL {
+	if s.testUrl != C.GetDefaultTestURL() {
 		url = s.testUrl
 	}
 
@@ -142,8 +142,8 @@ func NewSelector(option *GroupCommonOption, emptyFallback C.Proxy, providers []P
 			Type:           C.Selector,
 			Hidden:         option.Hidden,
 			Icon:           option.Icon,
-			Filter:         option.Filter,
-			ExcludeFilter:  option.ExcludeFilter,
+			FilterRegs:     option.filterRegs,
+			ExcludeFilters: option.excludeFilterRegs,
 			ExcludeType:    option.ExcludeType,
 			TestTimeout:    option.TestTimeout,
 			MaxFailedTimes: option.MaxFailedTimes,

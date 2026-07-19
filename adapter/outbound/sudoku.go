@@ -195,6 +195,7 @@ func NewSudoku(option SudokuOption) (*Sudoku, error) {
 	}
 
 	baseConf := sudoku.ProtocolConfig{
+		CertPool:                option.CertPool,
 		ServerAddress:           net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
 		Key:                     option.Key,
 		AEADMethod:              defaultConf.AEADMethod,
@@ -293,6 +294,7 @@ func (s *Sudoku) dialAndHandshake(ctx context.Context, cfg *sudoku.ProtocolConfi
 		if muxMode == "auto" && strings.ToLower(strings.TrimSpace(cfg.HTTPMaskMode)) != "ws" {
 			if client, cerr := s.getOrCreateHTTPMaskClient(cfg); cerr == nil && client != nil {
 				c, err = client.DialTunnel(ctx, httpmask.TunnelDialOptions{
+					CertPool:     cfg.CertPool,
 					Mode:         cfg.HTTPMaskMode,
 					TLSEnabled:   cfg.HTTPMaskTLSEnabled,
 					HostOverride: cfg.HTTPMaskHost,
@@ -427,6 +429,7 @@ func (s *Sudoku) getOrCreateHTTPMaskClient(cfg *sudoku.ProtocolConfig) (*httpmas
 	s.httpMaskMu.Unlock()
 
 	client, err := httpmask.NewTunnelClient(cfg.ServerAddress, httpmask.TunnelClientOptions{
+		CertPool:     cfg.CertPool,
 		TLSEnabled:   cfg.HTTPMaskTLSEnabled,
 		HostOverride: cfg.HTTPMaskHost,
 		DialContext:  s.dialer.DialContext,

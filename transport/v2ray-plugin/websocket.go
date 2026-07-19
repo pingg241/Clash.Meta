@@ -2,6 +2,7 @@ package obfs
 
 import (
 	"context"
+	"crypto/x509"
 	"net"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -14,6 +15,7 @@ import (
 
 // Option is options of websocket obfs
 type Option struct {
+	CertPool                 *x509.CertPool
 	Host                     string
 	Port                     string
 	Path                     string
@@ -50,6 +52,7 @@ func NewV2rayObfs(ctx context.Context, conn net.Conn, option *Option) (net.Conn,
 	if option.TLS {
 		config.TLS = true
 		config.TLSConfig, err = ca.GetTLSConfig(ca.Option{
+			CertPool: option.CertPool,
 			TLSConfig: &tls.Config{
 				ServerName:         option.Host,
 				InsecureSkipVerify: option.SkipCertVerify,

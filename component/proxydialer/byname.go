@@ -14,6 +14,25 @@ type Tunnel interface {
 	Proxies() map[string]C.Proxy
 }
 
+type proxyLookupTunnel interface {
+	LookupProxy(name string) (C.Proxy, bool)
+}
+
+type contextualProxyLookupTunnel interface {
+	LookupProxyForContext(ctx context.Context, name string) (C.Proxy, bool)
+}
+
+func lookupProxy(ctx context.Context, tunnel Tunnel, name string) (C.Proxy, bool) {
+	if lookup, ok := tunnel.(contextualProxyLookupTunnel); ok {
+		return lookup.LookupProxyForContext(ctx, name)
+	}
+	if lookup, ok := tunnel.(proxyLookupTunnel); ok {
+		return lookup.LookupProxy(name)
+	}
+	proxy, ok := tunnel.Proxies()[name]
+	return proxy, ok
+}
+
 type byNameProxyDialer struct {
 	proxyName string
 	tunnel    C.Tunnel
@@ -24,8 +43,7 @@ func (d byNameProxyDialer) DialContext(ctx context.Context, network, address str
 	if tunnel == nil {
 		return nil, fmt.Errorf("tunnel is invalid, must be proxydialer.Tunnel, but got: %T", d.tunnel)
 	}
-	proxies := tunnel.Proxies()
-	proxy, ok := proxies[d.proxyName]
+	proxy, ok := lookupProxy(ctx, tunnel, d.proxyName)
 	if !ok {
 		return nil, fmt.Errorf("proxyName[%s] not found", d.proxyName)
 	}
@@ -37,8 +55,7 @@ func (d byNameProxyDialer) ListenPacket(ctx context.Context, network, address st
 	if tunnel == nil {
 		return nil, fmt.Errorf("tunnel is invalid, must be proxydialer.Tunnel, but got: %T", d.tunnel)
 	}
-	proxies := tunnel.Proxies()
-	proxy, ok := proxies[d.proxyName]
+	proxy, ok := lookupProxy(ctx, tunnel, d.proxyName)
 	if !ok {
 		return nil, fmt.Errorf("proxyName[%s] not found", d.proxyName)
 	}

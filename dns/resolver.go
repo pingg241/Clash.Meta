@@ -2,13 +2,15 @@ package dns
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
 	"github.com/metacubex/mihomo/common/lru"
-	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/trie"
 	C "github.com/metacubex/mihomo/constant"
@@ -36,6 +38,46 @@ type result struct {
 	Error error
 }
 
+const (
+	resolverExchangeAttempts                  = 3
+	resolverMaxConcurrentExchanges            = 256
+	resolverMaxConcurrentExchangesPerResolver = 64
+)
+
+var (
+	errResolverStopped      = errors.New("dns resolver is stopped")
+	errResolverCacheCleared = errors.New("dns resolver cache was cleared")
+	errResolverBusy         = errors.New("dns resolver exchange capacity is exhausted")
+	resolverExchangeSlots   = make(chan struct{}, resolverMaxConcurrentExchanges)
+)
+
+type resolverExchangeKey struct {
+	question   string
+	generation uint64
+}
+
+type resolverExchangeCall struct {
+	done chan struct{}
+	once sync.Once
+	msg  *D.Msg
+	err  error
+}
+
+func (call *resolverExchangeCall) complete(msg *D.Msg, err error) {
+	call.once.Do(func() {
+		call.msg = msg
+		call.err = err
+		close(call.done)
+	})
+}
+
+func (call *resolverExchangeCall) result() (*D.Msg, error) {
+	if call.msg == nil {
+		return nil, call.err
+	}
+	return call.msg.Copy(), call.err
+}
+
 type Resolver struct {
 	ipv6                  bool
 	ipv6Timeout           time.Duration
@@ -43,10 +85,16 @@ type Resolver struct {
 	fallback              []dnsClient
 	fallbackDomainFilters []C.DomainMatcher
 	fallbackIPFilters     []C.IpMatcher
-	group                 singleflight.Group[*D.Msg]
 	cache                 dnsCache
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
+	exchangeMu            sync.Mutex
+	exchangeCalls         map[resolverExchangeKey]*resolverExchangeCall
+	exchangeGeneration    uint64
+	exchangeRunning       int
+	exchangeStopped       bool
+	exchangeStopContext   context.Context
+	exchangeStop          context.CancelFunc
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -160,16 +208,6 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
-	continueFetch := false
-	defer func() {
-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
-				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
-			}()
-		}
-	}()
 
 	q := m.Question[0]
 	msg, expireTime, hit := getMsgFromCache(r.cache, q)
@@ -181,7 +219,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		now := time.Now()
 		if expireTime.Before(now) {
 			setMsgTTL(msg, uint32(1)) // Continue fetch
-			continueFetch = true
+			_, _ = r.startExchange(ctx, m)
 		} else {
 			// updating TTL by subtracting common delta time from each DNS record
 			updateMsgTTL(msg, uint32(time.Until(expireTime).Seconds()))
@@ -193,78 +231,141 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
 func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
-	q := m.Question[0]
-
-	retryNum := 0
-	retryMax := 3
-	fn := func() (result *D.Msg, err error) {
-		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
-		defer cancel()
-		cache := false
-
-		defer func() {
-			if err != nil {
-				result = &D.Msg{}
-				result.Opcode = retryNum
-				retryNum++
-				return
-			}
-
-			if cache {
-				putMsgToCache(r.cache, q, result)
-			}
-		}()
-
-		isIPReq := isIPRequest(q)
-		if isIPReq {
-			cache = true
-			return r.ipExchange(ctx, m)
+	call, err := r.startExchange(ctx, m)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
-
-		if matched := r.matchPolicy(m); len(matched) != 0 {
-			result, cache, err = batchExchange(ctx, matched, m)
-			return
-		}
-		result, cache, err = batchExchange(ctx, r.main, m)
-		return
+		return nil, err
 	}
 
-	ch := r.group.DoChan(q.String(), fn)
-
-	var result singleflight.Result[*D.Msg]
-
 	select {
-	case result = <-ch:
-		break
+	case <-call.done:
+		return call.result()
 	case <-ctx.Done():
 		select {
-		case result = <-ch: // maybe ctxDone and chFinish in same time, get DoChan's result as much as possible
-			break
+		case <-call.done: // Prefer a concurrently completed exchange.
+			return call.result()
 		default:
-			go func() { // start a retrying monitor in background
-				result := <-ch
-				ret, err, shared := result.Val, result.Err, result.Shared
-				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(q.String(), fn)
-				}
-			}()
 			return nil, ctx.Err()
 		}
 	}
+}
 
-	ret, err, shared := result.Val, result.Err, result.Shared
-	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(q.String(), fn)
+func (r *Resolver) startExchange(ctx context.Context, m *D.Msg) (*resolverExchangeCall, error) {
+	detached := resolver.DetachedContext(ctx)
+	if err := detached.Err(); err != nil {
+		return nil, err
 	}
+	question := m.Question[0]
 
-	if err == nil {
-		msg = ret
-		if shared {
-			msg = msg.Copy()
+	r.exchangeMu.Lock()
+	if r.exchangeStopped {
+		r.exchangeMu.Unlock()
+		return nil, errResolverStopped
+	}
+	key := resolverExchangeKey{
+		question:   question.String(),
+		generation: r.exchangeGeneration,
+	}
+	if call := r.exchangeCalls[key]; call != nil {
+		r.exchangeMu.Unlock()
+		return call, nil
+	}
+	now := time.Now()
+	if cached, expireTime, hit := getMsgFromCache(r.cache, question); hit && !expireTime.Before(now) {
+		updateMsgTTL(cached, uint32(expireTime.Sub(now).Seconds()))
+		call := &resolverExchangeCall{done: make(chan struct{})}
+		call.complete(cached, nil)
+		r.exchangeMu.Unlock()
+		return call, nil
+	}
+	if r.exchangeRunning >= resolverMaxConcurrentExchangesPerResolver {
+		r.exchangeMu.Unlock()
+		return nil, errResolverBusy
+	}
+	select {
+	case resolverExchangeSlots <- struct{}{}:
+	default:
+		r.exchangeMu.Unlock()
+		return nil, errResolverBusy
+	}
+	if r.exchangeCalls == nil {
+		r.exchangeCalls = make(map[resolverExchangeKey]*resolverExchangeCall)
+	}
+	if r.exchangeStopContext == nil {
+		r.exchangeStopContext, r.exchangeStop = context.WithCancel(context.Background())
+	}
+	call := &resolverExchangeCall{done: make(chan struct{})}
+	r.exchangeCalls[key] = call
+	r.exchangeRunning++
+	stopContext := r.exchangeStopContext
+	request := m.Copy()
+	r.exchangeMu.Unlock()
+
+	go r.runExchange(key, call, detached, stopContext, question, request)
+	return call, nil
+}
+
+func (r *Resolver) runExchange(key resolverExchangeKey, call *resolverExchangeCall, detached, stopContext context.Context, question D.Question, request *D.Msg) {
+	ctx, cancel := context.WithTimeout(detached, resolver.DefaultDNSTimeout)
+	stopCancel := context.AfterFunc(stopContext, cancel)
+	var msg *D.Msg
+	var err error
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			msg = nil
+			err = fmt.Errorf("DNS exchange panic: %v", recovered)
+		}
+		stopCancel()
+		cancel()
+		r.exchangeMu.Lock()
+		if r.exchangeCalls[key] == call {
+			delete(r.exchangeCalls, key)
+		}
+		r.exchangeRunning--
+		call.complete(msg, err)
+		r.exchangeMu.Unlock()
+		<-resolverExchangeSlots
+	}()
+
+	cache := false
+	for attempt := 0; attempt < resolverExchangeAttempts; attempt++ {
+		msg, cache, err = r.exchangeOnce(ctx, request)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			msg = nil
+			err = ctxErr
+			cache = false
+			break
+		}
+		if err == nil {
+			break
 		}
 	}
+	if err != nil || !cache {
+		return
+	}
 
-	return
+	r.exchangeMu.Lock()
+	if !r.exchangeStopped &&
+		r.exchangeGeneration == key.generation &&
+		r.exchangeCalls[key] == call &&
+		ctx.Err() == nil {
+		putMsgToCache(r.cache, question, msg)
+	}
+	r.exchangeMu.Unlock()
+}
+
+func (r *Resolver) exchangeOnce(ctx context.Context, m *D.Msg) (msg *D.Msg, cache bool, err error) {
+	q := m.Question[0]
+	if isIPRequest(q) {
+		msg, err = r.ipExchange(ctx, m)
+		return msg, true, err
+	}
+	if matched := r.matchPolicy(m); len(matched) != 0 {
+		return batchExchange(ctx, matched, m)
+	}
+	return batchExchange(ctx, r.main, m)
 }
 
 func (r *Resolver) matchPolicy(m *D.Msg) []dnsClient {
@@ -392,9 +493,59 @@ func (r *Resolver) Invalid() bool {
 	return len(r.main) > 0
 }
 
+func (r *Resolver) detachExchangeCallsLocked() []*resolverExchangeCall {
+	r.exchangeGeneration++
+	calls := make([]*resolverExchangeCall, 0, len(r.exchangeCalls))
+	for key, call := range r.exchangeCalls {
+		calls = append(calls, call)
+		delete(r.exchangeCalls, key)
+	}
+	return calls
+}
+
 func (r *Resolver) ClearCache() {
-	if r != nil && r.cache != nil {
+	if r == nil {
+		return
+	}
+	r.exchangeMu.Lock()
+	calls := r.detachExchangeCallsLocked()
+	for _, call := range calls {
+		call.complete(nil, errResolverCacheCleared)
+	}
+	if r.cache != nil {
 		r.cache.Clear()
+	}
+	r.exchangeMu.Unlock()
+	if r.defaultResolver != nil && r.defaultResolver != r {
+		r.defaultResolver.ClearCache()
+	}
+}
+
+func (r *Resolver) Stop() {
+	if r == nil {
+		return
+	}
+	r.exchangeMu.Lock()
+	if r.exchangeStopped {
+		r.exchangeMu.Unlock()
+		return
+	}
+	r.exchangeStopped = true
+	calls := r.detachExchangeCallsLocked()
+	for _, call := range calls {
+		call.complete(nil, errResolverStopped)
+	}
+	stop := r.exchangeStop
+	if r.cache != nil {
+		r.cache.Clear()
+	}
+	r.exchangeMu.Unlock()
+
+	if stop != nil {
+		stop()
+	}
+	if r.defaultResolver != nil && r.defaultResolver != r {
+		r.defaultResolver.Stop()
 	}
 }
 
@@ -419,6 +570,7 @@ type NameServer struct {
 	ProxyName    string
 	Params       map[string]string
 	PreferH3     bool
+	CertPool     *x509.CertPool
 }
 
 func (ns NameServer) Equal(ns2 NameServer) bool {
@@ -432,7 +584,8 @@ func (ns NameServer) Equal(ns2 NameServer) bool {
 		ns.ProxyName == ns2.ProxyName &&
 		maps.Equal(ns.Params, ns2.Params) &&
 		ns.PreferH3 == ns2.PreferH3 {
-		return true
+		// CertPool is an immutable config snapshot; pointer identity is enough.
+		return ns.CertPool == ns2.CertPool
 	}
 	return false
 }
@@ -457,6 +610,7 @@ type Config struct {
 	ProxyServerPolicy    []Policy
 	CacheAlgorithm       string
 	CacheMaxSize         int
+	CertPool             *x509.CertPool
 }
 
 func (config Config) newCache() dnsCache {
@@ -483,6 +637,12 @@ func (rs Resolvers) ClearCache() {
 	rs.DirectResolver.ClearCache()
 }
 
+func (rs Resolvers) Stop() {
+	rs.Resolver.Stop()
+	rs.ProxyResolver.Stop()
+	rs.DirectResolver.Stop()
+}
+
 func (rs Resolvers) ResetConnection() {
 	rs.Resolver.ResetConnection()
 	rs.ProxyResolver.ResetConnection()
@@ -499,7 +659,7 @@ func NewResolverFromClient(client dnsClient) *Resolver {
 
 func NewResolver(config Config) (rs Resolvers) {
 	defaultResolver := &Resolver{
-		main:        transform(config.Default, nil),
+		main:        transform(config.Default, nil, config.CertPool),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 	}
@@ -518,7 +678,7 @@ func NewResolver(config Config) (rs Resolvers) {
 				}
 			}
 			// not in cache
-			dc := transform([]NameServer{ns}, defaultResolver)
+			dc := transform([]NameServer{ns}, defaultResolver, config.CertPool)
 			if len(dc) > 0 {
 				dc := dc[0]
 				nameServerCache = append(nameServerCache, struct {

@@ -300,8 +300,9 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
 			nss[i].ProxyAdapter = outbound
 		}
 		outbound.resolver = dns.NewResolver(dns.Config{
-			Main: nss,
-			IPv6: has6,
+			Main:     nss,
+			IPv6:     has6,
+			CertPool: option.CertPool,
 		})
 	}
 
@@ -556,7 +557,7 @@ func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 		return nil, err
 	}
 	if !metadata.Resolved() || w.resolver != nil {
-		r := resolver.DefaultResolver
+		r := resolver.DefaultResolverFromContext(ctx)
 		if w.resolver != nil {
 			r = w.resolver
 		}
@@ -596,7 +597,7 @@ func (w *WireGuard) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 
 func (w *WireGuard) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
 	if (!metadata.Resolved() || w.resolver != nil) && metadata.Host != "" {
-		r := resolver.DefaultResolver
+		r := resolver.DefaultResolverFromContext(ctx)
 		if w.resolver != nil {
 			r = w.resolver
 		}

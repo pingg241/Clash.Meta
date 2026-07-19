@@ -4,7 +4,7 @@ import (
 	"encoding"
 	"fmt"
 
-	"github.com/dlclark/regexp2"
+	"github.com/metacubex/mihomo/common/regexp2"
 )
 
 type overrideSchema struct {
@@ -70,10 +70,13 @@ func (o *overrideSchema) Apply(mapping map[string]any) error {
 	}
 
 	for _, expr := range o.ProxyName {
-		name := mapping["name"].(string)
+		name, ok := mapping["name"].(string)
+		if !ok {
+			return fmt.Errorf("proxy name override requires a string name")
+		}
 		newName, err := expr.Pattern.Replace(name, expr.Target, 0, -1)
 		if err != nil {
-			return fmt.Errorf("proxy name replace error: %w", err)
+			return fmt.Errorf("proxy name replace error: %w", regexp2.SafeError(err))
 		}
 		mapping["name"] = newName
 	}

@@ -27,7 +27,8 @@ var (
 
 // CacheFile store and update the cache file
 type CacheFile struct {
-	DB *bbolt.DB
+	DB               *bbolt.DB
+	providerMetadata providerMetadataRuntime
 }
 
 func (c *CacheFile) SetSelected(group, selected string) {
@@ -74,6 +75,9 @@ func (c *CacheFile) SelectedMap() map[string]string {
 }
 
 func (c *CacheFile) Close() error {
+	if c == nil || c.DB == nil {
+		return nil
+	}
 	return c.DB.Close()
 }
 

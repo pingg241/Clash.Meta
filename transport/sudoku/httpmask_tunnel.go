@@ -143,6 +143,7 @@ func DialHTTPMaskTunnel(ctx context.Context, serverAddress string, cfg *Protocol
 		}
 	}
 	return httpmask.DialTunnel(ctx, serverAddress, httpmask.TunnelDialOptions{
+		CertPool:       cfg.CertPool,
 		Mode:           cfg.HTTPMaskMode,
 		TLSEnabled:     cfg.HTTPMaskTLSEnabled,
 		HostOverride:   cfg.HTTPMaskHost,

@@ -1,6 +1,7 @@
 package inner
 
 import (
+	"context"
 	"errors"
 	"net"
 
@@ -19,6 +20,10 @@ func GetTunnel() C.Tunnel {
 }
 
 func HandleTcp(tunnel C.Tunnel, address string, proxy string) (conn net.Conn, err error) {
+	return HandleTcpContext(context.Background(), tunnel, address, proxy)
+}
+
+func HandleTcpContext(ctx context.Context, tunnel C.Tunnel, address string, proxy string) (conn net.Conn, err error) {
 	if tunnel == nil {
 		return nil, errors.New("tunnel uninitialized")
 	}
@@ -30,6 +35,7 @@ func HandleTcp(tunnel C.Tunnel, address string, proxy string) (conn net.Conn, er
 	metadata.Type = C.INNER
 	metadata.DNSMode = C.DNSNormal
 	metadata.Process = C.MihomoName
+	metadata.InboundContext = ctx
 	if proxy != "" {
 		metadata.SpecialProxy = proxy
 	}

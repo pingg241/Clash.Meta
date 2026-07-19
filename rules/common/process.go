@@ -3,10 +3,10 @@ package common
 import (
 	"strings"
 
+	"github.com/metacubex/mihomo/common/regexp2"
 	"github.com/metacubex/mihomo/component/wildcard"
 	C "github.com/metacubex/mihomo/constant"
-
-	"github.com/dlclark/regexp2"
+	"github.com/metacubex/mihomo/log"
 )
 
 type Process struct {
@@ -43,7 +43,13 @@ func (ps *Process) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, 
 
 	switch ps.ruleType {
 	case C.ProcessNameRegex, C.ProcessPathRegex:
-		match, _ := ps.regexp.MatchString(target)
+		match, err := ps.regexp.MatchString(target)
+		if err != nil {
+			ps.regexp.ReportError(err, func(err error) {
+				log.Warnln("[Rule] process regex %q match failed: %v", ps.regexp.String(), regexp2.SafeError(err))
+			})
+			return false, ps.adapter
+		}
 		return match, ps.adapter
 	case C.ProcessNameWildcard, C.ProcessPathWildcard:
 		return wildcard.Match(strings.ToLower(ps.pattern), strings.ToLower(target)), ps.adapter

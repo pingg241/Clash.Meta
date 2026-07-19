@@ -124,7 +124,7 @@ func (o *OpenVPN) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Co
 	var conn net.Conn
 	if !metadata.Resolved() || r != nil {
 		if r == nil {
-			r = resolver.DefaultResolver
+			r = resolver.DefaultResolverFromContext(ctx)
 		}
 		options := o.DialOptions()
 		options = append(options, dialer.WithResolver(r))
@@ -172,7 +172,7 @@ func (o *OpenVPN) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
 func (o *OpenVPN) resolveUDP(ctx context.Context, metadata *C.Metadata, r resolver.Resolver) error {
 	if (!metadata.Resolved() || r != nil) && metadata.Host != "" {
 		if r == nil {
-			r = resolver.DefaultResolver
+			r = resolver.DefaultResolverFromContext(ctx)
 		}
 		ip, err := resolveIPWithResolver(ctx, metadata.Host, o.prefer, r)
 		if err != nil {
@@ -277,8 +277,9 @@ func (o *OpenVPN) run(ctx context.Context) (wireguard.Device, resolver.Resolver,
 			nss[i].ProxyAdapter = o
 		}
 		o.resolver = dns.NewResolver(dns.Config{
-			Main: nss,
-			IPv6: openVPNPrefixesHas6(push.Prefixes),
+			Main:     nss,
+			IPv6:     openVPNPrefixesHas6(push.Prefixes),
+			CertPool: o.option.CertPool,
 		})
 	}
 	o.startPacketLoops()

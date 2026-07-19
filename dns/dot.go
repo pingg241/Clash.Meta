@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"runtime"
@@ -24,6 +25,7 @@ type dnsOverTLS struct {
 	dialer         *dnsDialer
 	skipCertVerify bool
 	disableReuse   bool
+	certPool       *x509.CertPool
 
 	access      sync.Mutex
 	connections deque.Deque[net.Conn] // LIFO
@@ -127,6 +129,7 @@ func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
 			ServerName:         t.host,
 			InsecureSkipVerify: t.skipCertVerify,
 		},
+		CertPool: t.certPool,
 	})
 	if err != nil {
 		_ = conn.Close()
@@ -159,12 +162,15 @@ func (t *dnsOverTLS) Close() error {
 	return nil
 }
 
-func newDoTClient(addr string, resolver *Resolver, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string) *dnsOverTLS {
+func newDoTClient(addr string, resolver *Resolver, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string, certPools ...*x509.CertPool) *dnsOverTLS {
 	host, port, _ := net.SplitHostPort(addr)
 	c := &dnsOverTLS{
 		port:   port,
 		host:   host,
 		dialer: newDNSDialer(resolver, proxyAdapter, proxyName),
+	}
+	if len(certPools) > 0 {
+		c.certPool = certPools[0]
 	}
 	c.connections.SetBaseCap(maxOldDotConns)
 	if params["skip-cert-verify"] == "true" {

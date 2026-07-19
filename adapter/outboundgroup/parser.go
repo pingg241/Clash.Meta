@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-
-	"github.com/dlclark/regexp2"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/common/regexp2"
 	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
@@ -23,29 +23,35 @@ var (
 )
 
 type GroupCommonOption struct {
-	Name                string   `group:"name"`
-	Type                string   `group:"type"`
-	Proxies             []string `group:"proxies,omitempty"`
-	Use                 []string `group:"use,omitempty"`
-	URL                 string   `group:"url,omitempty"`
-	Interval            int      `group:"interval,omitempty"`
-	TestTimeout         int      `group:"timeout,omitempty"`
-	MaxFailedTimes      int      `group:"max-failed-times,omitempty"`
-	EmptyFallback       string   `group:"empty-fallback,omitempty"`
-	Lazy                bool     `group:"lazy,omitempty"`
-	DisableUDP          bool     `group:"disable-udp,omitempty"`
-	Filter              string   `group:"filter,omitempty"`
-	ExcludeFilter       string   `group:"exclude-filter,omitempty"`
-	ExcludeType         string   `group:"exclude-type,omitempty"`
-	ExpectedStatus      string   `group:"expected-status,omitempty"`
-	IncludeAll          bool     `group:"include-all,omitempty"`
-	IncludeAllProxies   bool     `group:"include-all-proxies,omitempty"`
-	IncludeAllProviders bool     `group:"include-all-providers,omitempty"`
-	Hidden              bool     `group:"hidden,omitempty"`
-	Icon                string   `group:"icon,omitempty"`
+	Name                string            `group:"name"`
+	Type                string            `group:"type"`
+	Proxies             []string          `group:"proxies,omitempty"`
+	Use                 []string          `group:"use,omitempty"`
+	URL                 string            `group:"url,omitempty"`
+	Interval            int               `group:"interval,omitempty"`
+	TestTimeout         int               `group:"timeout,omitempty"`
+	MaxFailedTimes      int               `group:"max-failed-times,omitempty"`
+	EmptyFallback       string            `group:"empty-fallback,omitempty"`
+	Lazy                bool              `group:"lazy,omitempty"`
+	DisableUDP          bool              `group:"disable-udp,omitempty"`
+	Filter              string            `group:"filter,omitempty"`
+	ExcludeFilter       string            `group:"exclude-filter,omitempty"`
+	ExcludeType         string            `group:"exclude-type,omitempty"`
+	ExpectedStatus      string            `group:"expected-status,omitempty"`
+	IncludeAll          bool              `group:"include-all,omitempty"`
+	IncludeAllProxies   bool              `group:"include-all-proxies,omitempty"`
+	IncludeAllProviders bool              `group:"include-all-providers,omitempty"`
+	Hidden              bool              `group:"hidden,omitempty"`
+	Icon                string            `group:"icon,omitempty"`
+	filterRegs          []*regexp2.Regexp `group:"-"`
+	excludeFilterRegs   []*regexp2.Regexp `group:"-"`
 }
 
-func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]P.ProxyProvider, AllProxies []string, AllProviders []string) (C.ProxyAdapter, error) {
+func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]P.ProxyProvider, AllProxies []string, AllProviders []string, defaultTestURLs ...string) (C.ProxyAdapter, error) {
+	defaultTestURL := C.GetDefaultTestURL()
+	if len(defaultTestURLs) > 0 {
+		defaultTestURL = defaultTestURLs[0]
+	}
 	decoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true})
 
 	groupOption := &GroupCommonOption{
@@ -54,9 +60,28 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	if err := decoder.Decode(config, groupOption); err != nil {
 		return nil, errFormat
 	}
+	const (
+		maxDurationSeconds      = int64((1<<63 - 1) / int64(time.Second))
+		maxDurationMilliseconds = int64((1<<63 - 1) / int64(time.Millisecond))
+	)
+	if groupOption.Interval < 0 || int64(groupOption.Interval) > maxDurationSeconds {
+		return nil, fmt.Errorf("interval must be between 0 and %d seconds", maxDurationSeconds)
+	}
+	if groupOption.TestTimeout < 0 || int64(groupOption.TestTimeout) > maxDurationMilliseconds {
+		return nil, fmt.Errorf("timeout must be between 0 and %d milliseconds", maxDurationMilliseconds)
+	}
 
 	if groupOption.Type == "" || groupOption.Name == "" {
 		return nil, errFormat
+	}
+	var err error
+	groupOption.filterRegs, err = compileGroupFilters(groupOption.Filter, "filter")
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", groupOption.Name, err)
+	}
+	groupOption.excludeFilterRegs, err = compileGroupFilters(groupOption.ExcludeFilter, "exclude-filter")
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", groupOption.Name, err)
 	}
 
 	if _, ok := config["routing-mark"]; ok {
@@ -91,14 +116,13 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	}
 	if groupOption.IncludeAllProxies {
 		if groupOption.Filter != "" {
-			var filterRegs []*regexp2.Regexp
-			for _, filter := range strings.Split(groupOption.Filter, "`") {
-				filterReg := regexp2.MustCompile(filter, regexp2.None)
-				filterRegs = append(filterRegs, filterReg)
-			}
 			for _, p := range AllProxies {
-				for _, filterReg := range filterRegs {
-					if mat, _ := filterReg.MatchString(p); mat {
+				for _, filterReg := range groupOption.filterRegs {
+					mat, err := filterReg.MatchString(p)
+					if err != nil {
+						return nil, fmt.Errorf("%s: filter %q match proxy %q failed: %w", groupOption.Name, filterReg.String(), p, regexp2.SafeError(err))
+					}
+					if mat {
 						groupOption.Proxies = append(groupOption.Proxies, p)
 					}
 				}
@@ -141,7 +165,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 				}
 			}
 			if groupOption.URL == "" {
-				groupOption.URL = C.DefaultTestURL
+				groupOption.URL = defaultTestURL
 			}
 		} else {
 			addTestUrlToProviders(PDs, groupOption.URL, expectedStatus, groupOption.Filter, uint(groupOption.Interval))
@@ -160,7 +184,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		}
 
 		if groupOption.URL == "" {
-			groupOption.URL = C.DefaultTestURL
+			groupOption.URL = defaultTestURL
 		}
 
 		// select don't need auto health check
@@ -200,6 +224,22 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	}
 
 	return group, nil
+}
+
+func compileGroupFilters(value, field string) ([]*regexp2.Regexp, error) {
+	if value == "" {
+		return nil, nil
+	}
+	filters := strings.Split(value, "`")
+	compiled := make([]*regexp2.Regexp, 0, len(filters))
+	for _, filter := range filters {
+		expression, err := regexp2.Compile(filter, regexp2.None)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s regex %q: %w", field, filter, err)
+		}
+		compiled = append(compiled, expression)
+	}
+	return compiled, nil
 }
 
 func getProxies(mapping map[string]C.Proxy, list []string) ([]C.Proxy, error) {

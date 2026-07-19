@@ -28,6 +28,9 @@ func NewDNSDialer(r resolver.Resolver, proxyAdapter C.ProxyAdapter, proxyName st
 }
 
 func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	snapshot, stage := runtimeSnapshotFromContext(ctx)
+	ctx, runtimeCancel := withRuntimeSnapshot(ctx, snapshot, stage)
+	defer runtimeCancel()
 	r := d.r
 	proxyName := d.proxyName
 	proxyAdapter := d.proxyAdapter
@@ -63,13 +66,13 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
 				}
 				metadata.DstIP = dstIP
 			}
-			proxyAdapter, rule, err = resolveMetadata(metadata)
+			proxyAdapter, rule, err = resolveMetadataWithSnapshotContext(ctx, metadata, snapshot)
 			if err != nil {
 				return nil, err
 			}
 		} else {
 			var ok bool
-			proxyAdapter, ok = Proxies()[proxyName]
+			proxyAdapter, ok = snapshot.proxies[proxyName]
 			if ok {
 				metadata.SpecialProxy = proxyName // just for log
 			} else {
@@ -100,7 +103,7 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
 			logMetadataErr(metadata, rule, proxyAdapter, err)
 			return nil, err
 		}
-		logMetadata(metadata, rule, conn)
+		logMetadata(metadata, rule, conn, snapshot.mode)
 
 		conn = statistic.NewTCPTracker(conn, statistic.DefaultManager, metadata, rule, 0, 0, false)
 
@@ -119,7 +122,7 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
 			logMetadataErr(metadata, rule, proxyAdapter, err)
 			return nil, err
 		}
-		logMetadata(metadata, rule, packetConn)
+		logMetadata(metadata, rule, packetConn, snapshot.mode)
 
 		packetConn = statistic.NewUDPTracker(packetConn, statistic.DefaultManager, metadata, rule, 0, 0, false)
 
@@ -129,6 +132,9 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
 }
 
 func (d *DNSDialer) ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error) {
+	snapshot, stage := runtimeSnapshotFromContext(ctx)
+	ctx, runtimeCancel := withRuntimeSnapshot(ctx, snapshot, stage)
+	defer runtimeCancel()
 	r := d.r
 	proxyAdapter := d.proxyAdapter
 	proxyName := d.proxyName
@@ -153,13 +159,13 @@ func (d *DNSDialer) ListenPacket(ctx context.Context, network, addr string) (net
 	var rule C.Rule
 	if proxyAdapter == nil {
 		if proxyName == DnsRespectRules {
-			proxyAdapter, rule, err = resolveMetadata(metadata)
+			proxyAdapter, rule, err = resolveMetadataWithSnapshotContext(ctx, metadata, snapshot)
 			if err != nil {
 				return nil, err
 			}
 		} else {
 			var ok bool
-			proxyAdapter, ok = Proxies()[proxyName]
+			proxyAdapter, ok = snapshot.proxies[proxyName]
 			if ok {
 				metadata.SpecialProxy = proxyName // just for log
 			} else {
@@ -181,7 +187,7 @@ func (d *DNSDialer) ListenPacket(ctx context.Context, network, addr string) (net
 		logMetadataErr(metadata, rule, proxyAdapter, err)
 		return nil, err
 	}
-	logMetadata(metadata, rule, packetConn)
+	logMetadata(metadata, rule, packetConn, snapshot.mode)
 
 	packetConn = statistic.NewUDPTracker(packetConn, statistic.DefaultManager, metadata, rule, 0, 0, false)
 

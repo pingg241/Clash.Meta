@@ -3,6 +3,7 @@ package sing_vless
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -35,7 +36,25 @@ type Listener struct {
 	decryption *encryption.ServerInstance
 }
 
-func New(config LC.VlessServer, tunnel C.Tunnel, additions ...inbound.Addition) (sl *Listener, err error) {
+func New(config LC.VlessServer, tunnel C.Tunnel, additions ...inbound.Addition) (result *Listener, err error) {
+	var sl *Listener
+	committed := false
+	defer func() {
+		if committed || sl == nil {
+			return
+		}
+		var closeErr error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					closeErr = fmt.Errorf("close partial VLESS listener panic: %v", recovered)
+				}
+			}()
+			closeErr = sl.Close()
+		}()
+		err = errors.Join(err, closeErr)
+		result = nil
+	}()
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-VLESS"),
@@ -70,15 +89,6 @@ func New(config LC.VlessServer, tunnel C.Tunnel, additions ...inbound.Addition) 
 	if err != nil {
 		return nil, err
 	}
-	if sl.decryption != nil {
-		defer func() { // decryption must be closed to avoid the goroutine leak
-			if err != nil {
-				_ = sl.decryption.Close()
-				sl.decryption = nil
-			}
-		}()
-	}
-
 	httpServer := http.Server{
 		IdleTimeout: 30 * time.Second,
 		Protocols:   new(http.Protocols),
@@ -217,6 +227,9 @@ func New(config LC.VlessServer, tunnel C.Tunnel, additions ...inbound.Addition) 
 			tlsConfig.NextProtos = append([]string{"h2"}, tlsConfig.NextProtos...)
 		}
 	}
+	if realityBuilder == nil && tlsConfig.GetCertificate == nil && sl.decryption == nil && !config.AllowInsecure {
+		return nil, errors.New("disallow using Vless without any certificates/reality/decryption/allow-insecure config")
+	}
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
 
@@ -229,8 +242,6 @@ func New(config LC.VlessServer, tunnel C.Tunnel, additions ...inbound.Addition) 
 			l = realityBuilder.NewListener(l)
 		} else if tlsConfig.GetCertificate != nil {
 			l = tls.NewListener(l, tlsConfig)
-		} else if sl.decryption == nil && !config.AllowInsecure {
-			return nil, errors.New("disallow using Vless without any certificates/reality/decryption/allow-insecure config")
 		}
 		sl.listeners = append(sl.listeners, l)
 
@@ -253,13 +264,19 @@ func New(config LC.VlessServer, tunnel C.Tunnel, additions ...inbound.Addition) 
 		}()
 	}
 
+	committed = true
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
+	if l == nil {
+		return nil
+	}
 	l.closed = true
 	var retErr error
-	for _, lis := range l.listeners {
+	listeners := l.listeners
+	l.listeners = nil
+	for _, lis := range listeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err
@@ -267,6 +284,7 @@ func (l *Listener) Close() error {
 	}
 	if l.decryption != nil {
 		_ = l.decryption.Close()
+		l.decryption = nil
 	}
 	return retErr
 }

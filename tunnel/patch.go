@@ -3,7 +3,6 @@ package tunnel
 import (
 	"sort"
 	"sync"
-	"sync/atomic"
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -19,18 +18,8 @@ type ProxySnapshot struct {
 }
 
 var (
-	allProxiesAtomic atomic.Value // ProxySnapshot
-	proxyGeneration  atomic.Uint64
-	proxyPublishMu   sync.Mutex
+	proxyPublishMu sync.Mutex
 )
-
-func init() {
-	allProxiesAtomic.Store(ProxySnapshot{
-		Proxies: make(map[string]C.Proxy),
-		ByID:    make(map[string]C.Proxy),
-		Members: make(map[string][]C.Proxy),
-	})
-}
 
 // AllProxies returns the merged proxy map (static config + providers).
 // The returned map must be treated as read-only.
@@ -40,29 +29,38 @@ func AllProxies() map[string]C.Proxy {
 
 // AllProxiesSnapshot returns one immutable proxy generation.
 func AllProxiesSnapshot() ProxySnapshot {
-	if v := allProxiesAtomic.Load(); v != nil {
-		return v.(ProxySnapshot)
-	}
-	proxies, byID, members := mergeProxySnapshot(Proxies(), Providers())
-	return ProxySnapshot{Proxies: proxies, ByID: byID, Members: members}
+	return loadRuntimeSnapshot().allProxies
 }
 
 // UpdateAllProxies rebuilds the merged proxy map after a full config apply.
 func UpdateAllProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
 	proxyPublishMu.Lock()
 	defer proxyPublishMu.Unlock()
-	publishProxySnapshot(proxies, providers)
+	updateRuntimeSnapshot(func(snapshot *runtimeSnapshot) {
+		snapshot.allProxies = buildProxySnapshot(proxies, providers, 0)
+	})
+}
+
+func updateProxyConfiguration(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
+	proxiesSnapshot := cloneMap(proxies)
+	providersSnapshot := cloneMap(providers)
+	proxyPublishMu.Lock()
+	defer proxyPublishMu.Unlock()
+	updateRuntimeSnapshot(func(snapshot *runtimeSnapshot) {
+		snapshot.proxies = proxiesSnapshot
+		snapshot.providers = providersSnapshot
+		snapshot.allProxies = buildProxySnapshot(proxiesSnapshot, providersSnapshot, 0)
+	})
 }
 
 // RefreshAllProxies rebuilds the cache from the live Proxies()/Providers() maps.
 // Call after a proxy-provider hot update so UI/API see new nodes without full reload.
 func RefreshAllProxies() {
-	configMux.RLock()
-	defer configMux.RUnlock()
-
 	proxyPublishMu.Lock()
 	defer proxyPublishMu.Unlock()
-	publishProxySnapshot(proxies, providers)
+	updateRuntimeSnapshot(func(snapshot *runtimeSnapshot) {
+		snapshot.allProxies = buildProxySnapshot(snapshot.proxies, snapshot.providers, 0)
+	})
 }
 
 func mergeProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) map[string]C.Proxy {
@@ -70,14 +68,14 @@ func mergeProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvid
 	return merged
 }
 
-func publishProxySnapshot(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
+func buildProxySnapshot(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider, generation uint64) ProxySnapshot {
 	merged, byID, members := mergeProxySnapshot(proxies, providers)
-	allProxiesAtomic.Store(ProxySnapshot{
-		Generation: proxyGeneration.Add(1),
+	return ProxySnapshot{
+		Generation: generation,
 		Proxies:    merged,
 		ByID:       byID,
 		Members:    members,
-	})
+	}
 }
 
 func mergeProxySnapshot(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) (
@@ -154,5 +152,6 @@ func mergeProxySnapshot(proxies map[string]C.Proxy, providers map[string]P.Proxy
 
 // proxiesWithProviders is the uncached rebuild path (fallback / tests).
 func proxiesWithProviders() map[string]C.Proxy {
-	return mergeProxies(Proxies(), Providers())
+	snapshot := loadRuntimeSnapshot()
+	return mergeProxies(snapshot.proxies, snapshot.providers)
 }

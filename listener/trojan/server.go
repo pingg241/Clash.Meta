@@ -2,6 +2,7 @@ package trojan
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -37,7 +38,25 @@ type Listener struct {
 	handler    *sing.ListenerHandler
 }
 
-func New(config LC.TrojanServer, tunnel C.Tunnel, additions ...inbound.Addition) (sl *Listener, err error) {
+func New(config LC.TrojanServer, tunnel C.Tunnel, additions ...inbound.Addition) (result *Listener, err error) {
+	var sl *Listener
+	committed := false
+	defer func() {
+		if committed || sl == nil {
+			return
+		}
+		var closeErr error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					closeErr = fmt.Errorf("close partial Trojan listener panic: %v", recovered)
+				}
+			}()
+			closeErr = sl.Close()
+		}()
+		err = errors.Join(err, closeErr)
+		result = nil
+	}()
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TROJAN"),
@@ -155,6 +174,9 @@ func New(config LC.TrojanServer, tunnel C.Tunnel, additions ...inbound.Addition)
 		httpServer.Protocols.SetUnencryptedHTTP2(true)
 		tlsConfig.NextProtos = append([]string{"h2"}, tlsConfig.NextProtos...) // h2 must before http/1.1
 	}
+	if realityBuilder == nil && tlsConfig.GetCertificate == nil && !config.TrojanSSOption.Enabled && !config.AllowInsecure {
+		return nil, errors.New("disallow using Trojan without both certificates/reality/ss/allow-insecure config")
+	}
 
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
@@ -168,8 +190,6 @@ func New(config LC.TrojanServer, tunnel C.Tunnel, additions ...inbound.Addition)
 			l = realityBuilder.NewListener(l)
 		} else if tlsConfig.GetCertificate != nil {
 			l = tls.NewListener(l, tlsConfig)
-		} else if !config.TrojanSSOption.Enabled && !config.AllowInsecure {
-			return nil, errors.New("disallow using Trojan without both certificates/reality/ss/allow-insecure config")
 		}
 		sl.listeners = append(sl.listeners, l)
 
@@ -192,13 +212,19 @@ func New(config LC.TrojanServer, tunnel C.Tunnel, additions ...inbound.Addition)
 		}()
 	}
 
+	committed = true
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
+	if l == nil {
+		return nil
+	}
 	l.closed = true
 	var retErr error
-	for _, lis := range l.listeners {
+	listeners := l.listeners
+	l.listeners = nil
+	for _, lis := range listeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err

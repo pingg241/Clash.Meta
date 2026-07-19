@@ -33,13 +33,14 @@ import (
 )
 
 var (
-	uiPath = ""
-
 	httpServer *http.Server
 	tlsServer  *http.Server
 	unixServer *http.Server
 	pipeServer *http.Server
 	serverMu   sync.Mutex
+
+	serverGeneration uint64
+	activeServer     *serverSnapshot
 
 	embedMode = false
 )
@@ -82,6 +83,7 @@ type Config struct {
 	TLSAddr        string
 	UnixAddr       string
 	PipeAddr       string
+	UIPath         string
 	Secret         string
 	Certificate    string
 	PrivateKey     string
@@ -91,6 +93,24 @@ type Config struct {
 	DohServer      string
 	IsDebug        bool
 	Cors           Cors
+	ApplyConfig    ConfigApplyCallback
+	PatchConfig    ConfigPatchCallback
+}
+
+type serverSnapshot struct {
+	generation uint64
+	config     Config
+}
+
+type ServerGeneration uint64
+
+var ErrServerGenerationChanged = errors.New("external controller generation changed")
+
+// ServerInstallToken identifies one route publication. Rollback only restores
+// its predecessor while that publication is still current.
+type ServerInstallToken struct {
+	generation uint64
+	previous   *serverSnapshot
 }
 
 type Cors struct {
@@ -108,9 +128,100 @@ func (c Cors) Apply(r chi.Router) {
 	}).Handler)
 }
 
-func ReCreateServer(cfg *Config) error {
+// InstallServer replaces the controller with an immutable configuration
+// snapshot and returns a token that can conditionally restore its predecessor.
+func InstallServer(cfg *Config) (*ServerInstallToken, error) {
+	return installServer(cfg, nil)
+}
+
+// InstallServerIfCurrent installs cfg only while expected is still the current
+// route generation. It prevents canceled preparation work from publishing
+// after a stop or a newer configuration has already won.
+func InstallServerIfCurrent(cfg *Config, expected ServerGeneration) (*ServerInstallToken, error) {
+	return installServer(cfg, &expected)
+}
+
+func installServer(cfg *Config, expected *ServerGeneration) (*ServerInstallToken, error) {
+	if cfg == nil {
+		return nil, errors.New("external controller config is nil")
+	}
+
 	serverMu.Lock()
 	defer serverMu.Unlock()
+	if expected != nil && ServerGeneration(serverGeneration) != *expected {
+		return nil, ErrServerGenerationChanged
+	}
+
+	snapshot := &serverSnapshot{
+		generation: nextServerGenerationLocked(),
+		config:     cloneServerConfig(cfg),
+	}
+	token := &ServerInstallToken{
+		generation: snapshot.generation,
+		previous:   activeServer,
+	}
+	activeServer = snapshot
+	return token, replaceServersLocked(&snapshot.config)
+}
+
+func CurrentServerGeneration() ServerGeneration {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	return ServerGeneration(serverGeneration)
+}
+
+// ReCreateServer preserves the legacy non-transactional API. Transactional
+// callers should retain the token returned by InstallServer.
+func ReCreateServer(cfg *Config) error {
+	token, installErr := InstallServer(cfg)
+	if installErr == nil || token == nil {
+		return installErr
+	}
+	_, rollbackErr := token.Rollback()
+	return errors.Join(installErr, rollbackErr)
+}
+
+// Rollback restores the preceding route only if this token still owns the
+// current publication. A false result means a newer install or stop won.
+func (token *ServerInstallToken) Rollback() (bool, error) {
+	if token == nil {
+		return false, nil
+	}
+
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	if activeServer == nil || activeServer.generation != token.generation {
+		return false, nil
+	}
+
+	nextServerGenerationLocked()
+	if token.previous == nil {
+		activeServer = nil
+		return true, closeServersLocked()
+	}
+	restored := &serverSnapshot{
+		generation: serverGeneration,
+		config:     cloneServerConfig(&token.previous.config),
+	}
+	activeServer = restored
+	return true, replaceServersLocked(&restored.config)
+}
+
+func nextServerGenerationLocked() uint64 {
+	serverGeneration++
+	return serverGeneration
+}
+
+func cloneServerConfig(cfg *Config) Config {
+	cloned := *cfg
+	cloned.Cors.AllowOrigins = append([]string(nil), cfg.Cors.AllowOrigins...)
+	if cloned.UIPath != "" {
+		cloned.UIPath = C.Path.Resolve(cloned.UIPath)
+	}
+	return cloned
+}
+
+func replaceServersLocked(cfg *Config) error {
 
 	closeErr := closeServersLocked()
 	var errs []error
@@ -137,6 +248,8 @@ func ReCreateServer(cfg *Config) error {
 func StopServer() error {
 	serverMu.Lock()
 	defer serverMu.Unlock()
+	nextServerGenerationLocked()
+	activeServer = nil
 	return closeServersLocked()
 }
 
@@ -161,14 +274,10 @@ func closeServersLocked() error {
 	return errors.Join(errs...)
 }
 
-func SetUIPath(path string) {
-	uiPath = C.Path.Resolve(path)
-}
-
-func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+func router(cfg *Config, secret string) *chi.Mux {
 	r := chi.NewRouter()
-	cors.Apply(r)
-	if isDebug {
+	cfg.Cors.Apply(r)
+	if cfg.IsDebug {
 		r.Mount("/debug", func() http.Handler {
 			r := chi.NewRouter()
 			r.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +297,7 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 		r.Get("/traffic", traffic)
 		r.Get("/memory", memory)
 		r.Get("/version", version)
-		r.Mount("/configs", configRouter())
+		r.Mount("/configs", configRouter(cfg.ApplyConfig, cfg.PatchConfig))
 		r.Mount("/proxies", proxyRouter())
 		r.Mount("/group", groupRouter())
 		r.Mount("/rules", ruleRouter())
@@ -206,17 +315,17 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 
 	})
 
-	if uiPath != "" {
+	if cfg.UIPath != "" {
 		r.Group(func(r chi.Router) {
-			fs := http.StripPrefix("/ui", http.FileServer(http.Dir(uiPath)))
+			fs := http.StripPrefix("/ui", http.FileServer(http.Dir(cfg.UIPath)))
 			r.Get("/ui", http.RedirectHandler("/ui/", http.StatusTemporaryRedirect).ServeHTTP)
 			r.Get("/ui/*", func(w http.ResponseWriter, r *http.Request) {
 				fs.ServeHTTP(w, r)
 			})
 		})
 	}
-	if len(dohServer) > 0 && dohServer[0] == '/' {
-		r.Mount(dohServer, dohRouter())
+	if len(cfg.DohServer) > 0 && cfg.DohServer[0] == '/' {
+		r.Mount(cfg.DohServer, dohRouter())
 	}
 
 	return r
@@ -231,7 +340,7 @@ func start(cfg *Config) error {
 		}
 		log.Infoln("RESTful API listening at: %s", l.Addr().String())
 
-		server := newControllerServer(router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors))
+		server := newControllerServer(router(cfg, cfg.Secret))
 		httpServer = server
 		go func() { _ = server.Serve(l) }()
 	}
@@ -279,7 +388,7 @@ func startTLS(cfg *Config) error {
 				return fmt.Errorf("external controller ECH key: %w", err)
 			}
 		}
-		server := newControllerServer(router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors))
+		server := newControllerServer(router(cfg, cfg.Secret))
 		tlsServer = server
 		go func() { _ = server.Serve(tls.NewListener(l, tlsConfig)) }()
 	}
@@ -317,7 +426,7 @@ func startUnix(cfg *Config) error {
 		}
 		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
 
-		server := newControllerServer(router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors))
+		server := newControllerServer(router(cfg, ""))
 		unixServer = server
 		go func() { _ = server.Serve(l) }()
 	}
@@ -337,7 +446,7 @@ func startPipe(cfg *Config) error {
 		}
 		log.Infoln("RESTful API pipe listening at: %s", l.Addr().String())
 
-		server := newControllerServer(router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors))
+		server := newControllerServer(router(cfg, ""))
 		pipeServer = server
 		go func() { _ = server.Serve(l) }()
 	}

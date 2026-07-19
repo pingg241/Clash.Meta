@@ -317,6 +317,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 		}
 		obfsMode = opts.Mode
 		v2rayOption = &v2rayObfs.Option{
+			CertPool:                 option.CertPool,
 			Host:                     opts.Host,
 			Path:                     opts.Path,
 			Headers:                  opts.Headers,
@@ -349,10 +350,11 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 		}
 		obfsMode = opts.Mode
 		gostOption = &gost.Option{
-			Host:    opts.Host,
-			Path:    opts.Path,
-			Headers: opts.Headers,
-			Mux:     opts.Mux,
+			CertPool: option.CertPool,
+			Host:     opts.Host,
+			Path:     opts.Path,
+			Headers:  opts.Headers,
+			Mux:      opts.Mux,
 		}
 
 		if opts.TLS {
@@ -378,6 +380,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 		}
 
 		shadowTLSOpt = &shadowtls.ShadowTLSOption{
+			CertPool:          option.CertPool,
 			Password:          opt.Password,
 			Host:              opt.Host,
 			Fingerprint:       opt.Fingerprint,

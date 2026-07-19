@@ -1,6 +1,7 @@
 package sudoku
 
 import (
+	"crypto/x509"
 	"fmt"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 // ProtocolConfig defines the configuration for the Sudoku protocol stack.
 // It is intentionally kept close to the upstream Sudoku project to ensure wire compatibility.
 type ProtocolConfig struct {
+	CertPool *x509.CertPool
 	// Client-only: "host:port".
 	ServerAddress string
 

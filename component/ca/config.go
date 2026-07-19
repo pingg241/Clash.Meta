@@ -1,13 +1,14 @@
 package ca
 
 import (
+	"context"
 	"crypto/x509"
 	_ "embed"
 	"errors"
 	"fmt"
 	"os"
 	"strconv"
-	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/once"
 	"github.com/metacubex/mihomo/ntp"
@@ -15,9 +16,10 @@ import (
 	"github.com/metacubex/tls"
 )
 
-var globalCertPool *x509.CertPool
-var mutex sync.RWMutex
+var globalCertPool atomic.Pointer[x509.CertPool]
 var errNotMatch = errors.New("certificate fingerprints do not match")
+
+type certPoolContextKey struct{}
 
 //go:embed ca-certificates.crt
 var _CaCertificates []byte
@@ -25,59 +27,92 @@ var DisableEmbedCa, _ = strconv.ParseBool(os.Getenv("DISABLE_EMBED_CA"))
 var DisableSystemCa, _ = strconv.ParseBool(os.Getenv("DISABLE_SYSTEM_CA"))
 
 func AddCertificate(certificate string) error {
-	mutex.Lock()
-	defer mutex.Unlock()
-
 	if certificate == "" {
 		return fmt.Errorf("certificate is empty")
 	}
-
-	if globalCertPool == nil {
-		initializeCertPool()
+	for {
+		current := GetCertPool()
+		candidate := current.Clone()
+		if err := addCertificate(candidate, certificate); err != nil {
+			return err
+		}
+		if globalCertPool.CompareAndSwap(current, candidate) {
+			return nil
+		}
 	}
+}
 
-	if globalCertPool.AppendCertsFromPEM([]byte(certificate)) {
+func addCertificate(pool *x509.CertPool, certificate string) error {
+	if pool.AppendCertsFromPEM([]byte(certificate)) {
 		return nil
 	} else if cert, err := x509.ParseCertificate([]byte(certificate)); err == nil {
-		globalCertPool.AddCert(cert)
+		pool.AddCert(cert)
 		return nil
 	} else {
 		return fmt.Errorf("add certificate failed")
 	}
 }
 
-func initializeCertPool() {
+func NewCertPool(certificates []string) (*x509.CertPool, error) {
+	pool := systemCertPool()
 	var err error
+	for _, certificate := range certificates {
+		err = errors.Join(err, addCertificate(pool, certificate))
+	}
+	return pool, err
+}
+
+func WithCertPool(ctx context.Context, pool *x509.CertPool) context.Context {
+	if pool == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, certPoolContextKey{}, pool)
+}
+
+func systemCertPool() *x509.CertPool {
+	var err error
+	var pool *x509.CertPool
 	if DisableSystemCa {
-		globalCertPool = x509.NewCertPool()
+		pool = x509.NewCertPool()
 	} else {
-		globalCertPool, err = x509.SystemCertPool()
+		pool, err = x509.SystemCertPool()
 		if err != nil {
-			globalCertPool = x509.NewCertPool()
+			pool = x509.NewCertPool()
 		}
 	}
 	if !DisableEmbedCa {
-		globalCertPool.AppendCertsFromPEM(_CaCertificates)
+		pool.AppendCertsFromPEM(_CaCertificates)
 	}
+	return pool
 }
 
 func ResetCertificate() {
-	mutex.Lock()
-	defer mutex.Unlock()
-	initializeCertPool()
+	globalCertPool.Store(systemCertPool())
 }
 
 func GetCertPool() *x509.CertPool {
-	mutex.Lock()
-	defer mutex.Unlock()
-	if globalCertPool == nil {
-		initializeCertPool()
+	if pool := globalCertPool.Load(); pool != nil {
+		return pool
 	}
-	return globalCertPool
+	pool := systemCertPool()
+	if globalCertPool.CompareAndSwap(nil, pool) {
+		return pool
+	}
+	return globalCertPool.Load()
+}
+
+// SetCertPool atomically publishes an immutable certificate pool snapshot.
+// Callers must not mutate pool after publishing it.
+func SetCertPool(pool *x509.CertPool) {
+	if pool == nil {
+		pool = systemCertPool()
+	}
+	globalCertPool.Store(pool)
 }
 
 type Option struct {
 	TLSConfig   *tls.Config
+	CertPool    *x509.CertPool
 	Fingerprint string
 	ZeroTrust   bool
 	Certificate string
@@ -85,6 +120,10 @@ type Option struct {
 }
 
 func GetTLSConfig(opt Option) (tlsConfig *tls.Config, err error) {
+	return GetTLSConfigContext(context.Background(), opt)
+}
+
+func GetTLSConfigContext(ctx context.Context, opt Option) (tlsConfig *tls.Config, err error) {
 	tlsConfig = opt.TLSConfig
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{}
@@ -93,6 +132,10 @@ func GetTLSConfig(opt Option) (tlsConfig *tls.Config, err error) {
 
 	if opt.ZeroTrust {
 		tlsConfig.RootCAs = zeroTrustCertPool()
+	} else if opt.CertPool != nil {
+		tlsConfig.RootCAs = opt.CertPool
+	} else if pool, ok := ctx.Value(certPoolContextKey{}).(*x509.CertPool); ok && pool != nil {
+		tlsConfig.RootCAs = pool
 	} else {
 		tlsConfig.RootCAs = GetCertPool()
 	}

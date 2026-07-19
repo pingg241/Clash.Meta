@@ -2,7 +2,9 @@ package route
 
 import (
 	"context"
+	"errors"
 
+	providerAdapter "github.com/metacubex/mihomo/adapter/provider"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/tunnel"
@@ -61,7 +63,18 @@ func updateProvider(w http.ResponseWriter, r *http.Request) {
 
 func healthCheckProvider(w http.ResponseWriter, r *http.Request) {
 	provider := r.Context().Value(CtxKeyProvider).(P.ProxyProvider)
-	provider.HealthCheck()
+	if err := provider.HealthCheckContext(r.Context()); err != nil {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			render.Status(r, http.StatusGatewayTimeout)
+		case errors.Is(err, providerAdapter.ErrHealthCheckBusy):
+			render.Status(r, http.StatusConflict)
+		default:
+			render.Status(r, http.StatusServiceUnavailable)
+		}
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
 	render.NoContent(w, r)
 }
 

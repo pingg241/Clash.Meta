@@ -2,6 +2,7 @@ package gost
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -49,6 +50,7 @@ const (
 
 // RelayOption is the common gost relay transport configuration that can wrap any TCP outbound dial.
 type RelayOption struct {
+	CertPool          *x509.CertPool
 	Server            string `proxy:"server,omitempty"`
 	Port              int    `proxy:"port,omitempty"`
 	Forward           bool   `proxy:"forward,omitempty"`
@@ -173,6 +175,7 @@ func (d *relayDialer) dialRelayServer(ctx context.Context, fallbackAddress strin
 
 	if d.option.TLS {
 		tlsConn, err := mihomoVMess.StreamTLSConn(ctx, conn, &mihomoVMess.TLSConfig{
+			CertPool:          d.option.CertPool,
 			Host:              d.serverName(relayAddress),
 			SkipCertVerify:    d.option.SkipCertVerify,
 			FingerPrint:       d.option.Fingerprint,

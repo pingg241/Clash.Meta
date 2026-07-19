@@ -150,9 +150,14 @@ type RuleWrapper interface {
 }
 
 type RuleMatchHelper struct {
-	ResolveIP   func()
-	FindProcess func()
-	CheckPassRule func(adapterName string) bool
+	ResolveIP          func()
+	FindProcess        func()
+	CheckPassRule      func(adapterName string) bool
+	LookupRuleProvider func(name string) (RuleProviderMatcher, bool)
+}
+
+type RuleProviderMatcher interface {
+	Match(metadata *Metadata, helper RuleMatchHelper) bool
 }
 
 type RuleGroup interface {

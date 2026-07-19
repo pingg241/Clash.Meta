@@ -2,6 +2,7 @@ package sing_shadowtls
 
 import (
 	"context"
+	"crypto/x509"
 	"net"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -23,6 +24,7 @@ var (
 )
 
 type ShadowTLSOption struct {
+	CertPool          *x509.CertPool
 	Password          string
 	Host              string
 	Fingerprint       string
@@ -36,6 +38,7 @@ type ShadowTLSOption struct {
 
 func NewShadowTLS(ctx context.Context, conn net.Conn, option *ShadowTLSOption) (net.Conn, error) {
 	tlsConfig, err := ca.GetTLSConfig(ca.Option{
+		CertPool: option.CertPool,
 		TLSConfig: &tls.Config{
 			NextProtos:         option.ALPN,
 			MinVersion:         tls.VersionTLS12,

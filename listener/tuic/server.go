@@ -1,6 +1,8 @@
 package tuic
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -32,7 +34,25 @@ type Listener struct {
 	servers      []*tuic.Server
 }
 
-func New(config LC.TuicServer, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+func New(config LC.TuicServer, tunnel C.Tunnel, additions ...inbound.Addition) (result *Listener, err error) {
+	var sl *Listener
+	committed := false
+	defer func() {
+		if committed || sl == nil {
+			return
+		}
+		var closeErr error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					closeErr = fmt.Errorf("close partial TUIC listener panic: %v", recovered)
+				}
+			}()
+			closeErr = sl.Close()
+		}()
+		err = errors.Join(err, closeErr)
+		result = nil
+	}()
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TUIC"),
@@ -172,7 +192,7 @@ func New(config LC.TuicServer, tunnel C.Tunnel, additions ...inbound.Addition) (
 		option.Users = users
 	}
 
-	sl := &Listener{false, config, nil, nil}
+	sl = &Listener{false, config, nil, nil}
 
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
@@ -206,19 +226,27 @@ func New(config LC.TuicServer, tunnel C.Tunnel, additions ...inbound.Addition) (
 		}()
 	}
 
+	committed = true
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
+	if l == nil {
+		return nil
+	}
 	l.closed = true
 	var retErr error
-	for _, lis := range l.servers {
+	servers := l.servers
+	udpListeners := l.udpListeners
+	l.servers = nil
+	l.udpListeners = nil
+	for _, lis := range servers {
 		err := lis.Close()
 		if err != nil {
 			retErr = err
 		}
 	}
-	for _, lis := range l.udpListeners {
+	for _, lis := range udpListeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err

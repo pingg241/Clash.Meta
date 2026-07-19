@@ -39,6 +39,7 @@ func GetTcpConcurrent() bool {
 
 func DialContext(ctx context.Context, network, address string, options ...Option) (net.Conn, error) {
 	opt := applyOptions(options...)
+	applyContextDefaults(ctx, &opt)
 
 	if opt.network == 4 || opt.network == 6 {
 		if strings.Contains(network, "tcp") {
@@ -78,13 +79,14 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 
 func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort, options ...Option) (net.PacketConn, error) {
 	opt := applyOptions(options...)
+	applyContextDefaults(ctx, &opt)
 
 	lc := &net.ListenConfig{}
 	if opt.addrReuse {
 		addrReuseToListenConfig(lc)
 	}
-	if DefaultSocketHook != nil { // ignore interfaceName, routingMark when DefaultSocketHook not null (in CMFA)
-		socketHookToListenConfig(lc)
+	if socketHook := loadDefaultSocketHook(); socketHook != nil { // CMFA hook owns binding and routing.
+		socketHookToListenConfig(lc, socketHook)
 	} else {
 		if opt.interfaceName == "" {
 			opt.interfaceName = DefaultInterface.Load()
@@ -140,8 +142,8 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 	keepalive.SetNetDialer(dialer)
 	mptcp.SetNetDialer(dialer, opt.mpTcp)
 
-	if DefaultSocketHook != nil { // ignore interfaceName, routingMark and tfo when DefaultSocketHook not null (in CMFA)
-		socketHookToToDialer(dialer)
+	if socketHook := loadDefaultSocketHook(); socketHook != nil { // CMFA hook owns binding, routing and TFO.
+		socketHookToDialer(dialer, socketHook)
 	} else {
 		if opt.interfaceName == "" {
 			opt.interfaceName = DefaultInterface.Load()
@@ -176,8 +178,8 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 
 func ICMPControl(destination netip.Addr) func(network, address string, conn syscall.RawConn) error {
 	return func(network, address string, conn syscall.RawConn) error {
-		if DefaultSocketHook != nil {
-			return DefaultSocketHook(network, address, conn)
+		if socketHook := loadDefaultSocketHook(); socketHook != nil {
+			return socketHook(network, address, conn)
 		}
 		dialer := &net.Dialer{}
 		interfaceName := DefaultInterface.Load()
@@ -374,7 +376,7 @@ func parseAddr(ctx context.Context, network, address string, preferResolver reso
 	}
 
 	if preferResolver == nil {
-		preferResolver = resolver.ProxyServerHostResolver()
+		preferResolver = resolver.ProxyServerHostResolverFromContext(ctx)
 	}
 
 	var ips []netip.Addr

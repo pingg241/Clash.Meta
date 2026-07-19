@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	crand "crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -63,6 +64,7 @@ const (
 )
 
 type TunnelDialOptions struct {
+	CertPool     *x509.CertPool
 	Mode         string
 	TLSEnabled   bool   // when true, use HTTPS; otherwise, use HTTP (no port-based inference)
 	HostOverride string // optional Host header / SNI host (without scheme); accepts "example.com" or "example.com:443"
@@ -89,6 +91,7 @@ type TunnelDialOptions struct {
 }
 
 type TunnelClientOptions struct {
+	CertPool     *x509.CertPool
 	TLSEnabled   bool
 	HostOverride string
 	DialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -106,7 +109,7 @@ func NewTunnelClient(serverAddress string, opts TunnelClientOptions) (*TunnelCli
 		maxIdle = 32
 	}
 
-	transport, target, err := buildHTTPTransport(serverAddress, opts.TLSEnabled, opts.HostOverride, opts.DialContext, maxIdle)
+	transport, target, err := buildHTTPTransport(serverAddress, opts.TLSEnabled, opts.HostOverride, opts.DialContext, maxIdle, opts.CertPool)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +245,7 @@ type httpClientTarget struct {
 	headerHost string
 }
 
-func buildHTTPTransport(serverAddress string, tlsEnabled bool, hostOverride string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error), maxIdleConns int) (*http.Transport, httpClientTarget, error) {
+func buildHTTPTransport(serverAddress string, tlsEnabled bool, hostOverride string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error), maxIdleConns int, certPools ...*x509.CertPool) (*http.Transport, httpClientTarget, error) {
 	if dialContext == nil {
 		return nil, httpClientTarget{}, errors.New("httpmask: DialContext is nil")
 	}
@@ -265,8 +268,12 @@ func buildHTTPTransport(serverAddress string, tlsEnabled bool, hostOverride stri
 		},
 	}
 	if scheme == "https" {
+		var certPool *x509.CertPool
+		if len(certPools) > 0 {
+			certPool = certPools[0]
+		}
 		var tlsConf *tls.Config
-		tlsConf, err = ca.GetTLSConfig(ca.Option{TLSConfig: &tls.Config{
+		tlsConf, err = ca.GetTLSConfig(ca.Option{CertPool: certPool, TLSConfig: &tls.Config{
 			ServerName: serverName,
 			MinVersion: tls.VersionTLS12,
 		}})
@@ -284,7 +291,7 @@ func buildHTTPTransport(serverAddress string, tlsEnabled bool, hostOverride stri
 }
 
 func newHTTPClient(serverAddress string, opts TunnelDialOptions, maxIdleConns int) (*http.Client, httpClientTarget, error) {
-	transport, target, err := buildHTTPTransport(serverAddress, opts.TLSEnabled, opts.HostOverride, opts.DialContext, maxIdleConns)
+	transport, target, err := buildHTTPTransport(serverAddress, opts.TLSEnabled, opts.HostOverride, opts.DialContext, maxIdleConns, opts.CertPool)
 	if err != nil {
 		return nil, httpClientTarget{}, err
 	}

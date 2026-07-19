@@ -99,6 +99,7 @@ func (t *Trojan) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.
 
 		wsOpts.TLS = true
 		wsOpts.TLSConfig, err = ca.GetTLSConfig(ca.Option{
+			CertPool: t.option.CertPool,
 			TLSConfig: &tls.Config{
 				NextProtos:         alpn,
 				MinVersion:         tls.VersionTLS12,
@@ -124,6 +125,7 @@ func (t *Trojan) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.
 			alpn = t.option.ALPN
 		}
 		c, err = vmess.StreamTLSConn(ctx, c, &vmess.TLSConfig{
+			CertPool:          t.option.CertPool,
 			Host:              t.option.SNI,
 			SkipCertVerify:    t.option.SkipCertVerify,
 			FingerPrint:       t.option.Fingerprint,
@@ -305,6 +307,7 @@ func NewTrojan(option TrojanOption) (*Trojan, error) {
 		}
 
 		tlsConfig := &vmess.TLSConfig{
+			CertPool:          option.CertPool,
 			Host:              option.SNI,
 			SkipCertVerify:    option.SkipCertVerify,
 			FingerPrint:       option.Fingerprint,

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -60,7 +61,25 @@ const (
 	DefaultTLSTimeout = DefaultTCPTimeout
 )
 
-var DefaultTestURL = "https://www.gstatic.com/generate_204"
+const DefaultTestURL = "https://www.gstatic.com/generate_204"
+
+var defaultTestURL atomic.Value
+
+func init() {
+	defaultTestURL.Store(DefaultTestURL)
+}
+
+func GetDefaultTestURL() string {
+	return defaultTestURL.Load().(string)
+}
+
+func SetDefaultTestURL(value string) {
+	defaultTestURL.Store(value)
+}
+
+func CompareAndSwapDefaultTestURL(old, next string) bool {
+	return defaultTestURL.CompareAndSwap(old, next)
+}
 
 var ErrNotSupport = errors.New("no support")
 

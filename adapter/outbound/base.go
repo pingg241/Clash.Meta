@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -177,7 +178,7 @@ func (b *Base) DialOptions() (opts []dialer.Option) {
 
 func (b *Base) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
 	if !metadata.Resolved() {
-		ip, err := resolveIPWithResolver(ctx, metadata.Host, b.prefer, resolver.DefaultResolver)
+		ip, err := resolveIPWithResolver(ctx, metadata.Host, b.prefer, resolver.DefaultResolverFromContext(ctx))
 		if err != nil {
 			return fmt.Errorf("can't resolve ip: %w", err)
 		}
@@ -201,9 +202,10 @@ type BasicOption struct {
 	//
 	// The following parameters are used internally, assign value by the structure decoder are disallowed
 	//
-	DialerForAPI C.Dialer `proxy:"-"` // the dialer used for API usage has higher priority than all the above configurations.
-	TunnelForAPI C.Tunnel `proxy:"-"`
-	ProviderName string   `proxy:"-"`
+	DialerForAPI C.Dialer       `proxy:"-"` // the dialer used for API usage has higher priority than all the above configurations.
+	TunnelForAPI C.Tunnel       `proxy:"-"`
+	ProviderName string         `proxy:"-"`
+	CertPool     *x509.CertPool `proxy:"-"`
 }
 
 func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {

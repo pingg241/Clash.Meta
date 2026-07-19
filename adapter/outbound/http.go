@@ -153,6 +153,7 @@ func NewHttp(option HttpOption) (*Http, error) {
 		}
 		var err error
 		tlsConfig, err = ca.GetTLSConfig(ca.Option{
+			CertPool: option.CertPool,
 			TLSConfig: &tls.Config{
 				InsecureSkipVerify: option.SkipCertVerify,
 				ServerName:         sni,

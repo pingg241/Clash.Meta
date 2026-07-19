@@ -1,16 +1,19 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/convert"
+	"github.com/metacubex/mihomo/common/regexp2"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/yaml"
 	"github.com/metacubex/mihomo/component/age"
@@ -18,10 +21,7 @@ import (
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/tunnel/statistic"
-
-	"github.com/dlclark/regexp2"
-	"github.com/metacubex/http"
+	"github.com/metacubex/mihomo/log"
 )
 
 const (
@@ -54,6 +54,7 @@ type baseProvider struct {
 	proxies     []C.Proxy
 	healthCheck *HealthCheck
 	version     uint32
+	activated   atomic.Bool
 }
 
 func (bp *baseProvider) Name() string {
@@ -67,14 +68,38 @@ func (bp *baseProvider) Version() uint32 {
 }
 
 func (bp *baseProvider) Initial() error {
-	if bp.healthCheck.auto() {
-		go bp.healthCheck.process()
+	if err := bp.Prepare(); err != nil {
+		return err
+	}
+	return bp.Activate()
+}
+
+func (bp *baseProvider) Prepare() error {
+	return nil
+}
+
+func (bp *baseProvider) Activate() error {
+	if !bp.activated.CompareAndSwap(false, true) {
+		return nil
+	}
+	if err := bp.healthCheck.Resume(); err != nil {
+		bp.activated.Store(false)
+		return err
 	}
 	return nil
 }
 
+func (bp *baseProvider) Pause() error {
+	bp.activated.Store(false)
+	return bp.healthCheck.Pause()
+}
+
 func (bp *baseProvider) HealthCheck() {
 	bp.healthCheck.check()
+}
+
+func (bp *baseProvider) HealthCheckContext(ctx context.Context) error {
+	return bp.healthCheck.checkWithContext(ctx)
 }
 
 func (bp *baseProvider) Type() P.ProviderType {
@@ -102,7 +127,9 @@ func (bp *baseProvider) HealthCheckURL() string {
 }
 
 func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
-	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
+	if err := bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval); err != nil {
+		log.Warnln("[Provider] register health check for %s failed: %v", bp.Name(), err)
+	}
 }
 
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
@@ -112,17 +139,18 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.healthCheck.setProxies(proxies)
 	autoHC := bp.healthCheck.auto()
 	bp.mutex.Unlock()
-	if autoHC {
+	active := bp.activated.Load()
+	if autoHC && active {
 		go bp.healthCheck.check()
 	}
-	if OnProxyProviderUpdated != nil {
+	if active && OnProxyProviderUpdated != nil {
 		OnProxyProviderUpdated()
 	}
 }
 
 func (bp *baseProvider) Close() error {
-	bp.healthCheck.close()
-	return nil
+	bp.activated.Store(false)
+	return bp.healthCheck.Close()
 }
 
 // ProxySetProvider for auto gc
@@ -133,7 +161,8 @@ type ProxySetProvider struct {
 type proxySetProvider struct {
 	baseProvider
 	*resource.Fetcher[[]C.Proxy]
-	subscriptionInfo *SubscriptionInfo
+	subscriptionMutex sync.RWMutex
+	subscriptionInfo  *SubscriptionInfo
 }
 
 func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
@@ -145,7 +174,7 @@ func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
 		TestUrl:          pp.healthCheck.url,
 		ExpectedStatus:   pp.healthCheck.expectedStatus.String(),
 		UpdatedAt:        pp.UpdatedAt(),
-		SubscriptionInfo: pp.subscriptionInfo,
+		SubscriptionInfo: pp.GetSubscriptionInfo(),
 	})
 }
 
@@ -159,35 +188,78 @@ func (pp *proxySetProvider) Update() error {
 }
 
 func (pp *proxySetProvider) Initial() error {
-	if err := pp.baseProvider.Initial(); err != nil {
+	if err := pp.Prepare(); err != nil {
 		return err
 	}
-	_, err := pp.Fetcher.Initial()
+	if err := pp.Commit(); err != nil {
+		return err
+	}
+	return pp.Activate()
+}
+
+func (pp *proxySetProvider) Prepare() error {
+	return pp.PrepareContext(context.Background())
+}
+
+func (pp *proxySetProvider) PrepareContext(ctx context.Context) error {
+	_, err := pp.Fetcher.PrepareContext(ctx)
 	if err != nil {
 		return err
 	}
-	if subscriptionInfo := cachefile.Cache().GetSubscriptionInfo(pp.Name()); subscriptionInfo != "" {
-		pp.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
+	metadataSource := pp.Vehicle().Url()
+	if source, ok := pp.Vehicle().(interface{ MetadataSourceKey() string }); ok {
+		metadataSource = source.MetadataSourceKey()
 	}
-	pp.closeAllConnections()
+	if subscriptionInfo := cachefile.Cache().GetSubscriptionInfoForSource(pp.Name(), metadataSource); subscriptionInfo != "" {
+		pp.subscriptionMutex.Lock()
+		pp.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
+		pp.subscriptionMutex.Unlock()
+	}
 	return nil
 }
 
-func (pp *proxySetProvider) closeAllConnections() {
-	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
-		for _, chain := range c.ProviderChains() {
-			if chain == pp.Name() {
-				_ = c.Close()
-				break
-			}
-		}
-		return true
-	})
+func (pp *proxySetProvider) Activate() error {
+	if err := pp.Fetcher.Activate(); err != nil {
+		return err
+	}
+	if err := pp.baseProvider.Activate(); err != nil {
+		return errors.Join(err, pp.Fetcher.Pause())
+	}
+	return nil
+}
+
+func (pp *proxySetProvider) Pause() error {
+	return errors.Join(pp.baseProvider.Pause(), pp.Fetcher.Pause())
+}
+
+func (pp *proxySetProvider) PrepareCommit() error {
+	return pp.Fetcher.PrepareCommit()
+}
+
+func (pp *proxySetProvider) CommitPrepared() error {
+	return pp.Fetcher.CommitPrepared()
+}
+
+func (pp *proxySetProvider) RollbackPrepared() error {
+	return pp.Fetcher.RollbackPrepared()
+}
+
+func (pp *proxySetProvider) FinalizeCommit() {
+	if err := pp.FinalizeCommitCritical()(); err != nil {
+		log.Warnln("[Provider] finalize %s metadata failed: %v", pp.Name(), err)
+	}
+}
+
+func (pp *proxySetProvider) FinalizeCommitCritical() func() error {
+	return pp.Fetcher.FinalizeCommitCritical()
+}
+
+func (pp *proxySetProvider) Commit() error {
+	return pp.Fetcher.Commit()
 }
 
 func (pp *proxySetProvider) Close() error {
-	_ = pp.baseProvider.Close()
-	return pp.Fetcher.Close()
+	return errors.Join(pp.baseProvider.Close(), pp.Fetcher.Close())
 }
 
 func NewProxySetProvider(name string, interval time.Duration, payload []map[string]any, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (*ProxySetProvider, error) {
@@ -217,11 +289,14 @@ func NewProxySetProvider(name string, interval time.Duration, payload []map[stri
 	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, pd.setProxies)
 	pd.Fetcher = fetcher
 	if httpVehicle, ok := vehicle.(*resource.HTTPVehicle); ok {
-		httpVehicle.SetInRead(func(resp *http.Response) {
-			if subscriptionInfo := resp.Header.Get("subscription-userinfo"); subscriptionInfo != "" {
-				cachefile.Cache().SetSubscriptionInfo(name, subscriptionInfo)
-				pd.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
+		httpVehicle.SetSubscriptionInfo(name, func(subscriptionInfo string) {
+			pd.subscriptionMutex.Lock()
+			defer pd.subscriptionMutex.Unlock()
+			if subscriptionInfo == "" {
+				pd.subscriptionInfo = nil
+				return
 			}
+			pd.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
 		})
 	}
 
@@ -349,7 +424,7 @@ func (cp *CompatibleProvider) Close() error {
 	return cp.compatibleProvider.Close()
 }
 
-func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string) (resource.Parser[[]C.Proxy], error) {
+func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string, options ...adapter.ProxyOption) (resource.Parser[[]C.Proxy], error) {
 	var excludeTypeArray []string
 	if excludeType != "" {
 		excludeTypeArray = strings.Split(excludeType, "|")
@@ -360,7 +435,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 		for _, excludeFilter := range strings.Split(excludeFilter, "`") {
 			excludeFilterReg, err := regexp2.Compile(excludeFilter, regexp2.None)
 			if err != nil {
-				return nil, fmt.Errorf("invalid excludeFilter regex: %w", err)
+				return nil, fmt.Errorf("invalid exclude-filter regex %q: %w", excludeFilter, err)
 			}
 			excludeFilterRegs = append(excludeFilterRegs, excludeFilterReg)
 		}
@@ -370,7 +445,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 	for _, filter := range strings.Split(filter, "`") {
 		filterReg, err := regexp2.Compile(filter, regexp2.None)
 		if err != nil {
-			return nil, fmt.Errorf("invalid filter regex: %w", err)
+			return nil, fmt.Errorf("invalid filter regex %q: %w", filter, err)
 		}
 		filterRegs = append(filterRegs, filterReg)
 	}
@@ -432,13 +507,21 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 				}
 				if len(excludeFilterRegs) > 0 {
 					for _, excludeFilterReg := range excludeFilterRegs {
-						if mat, _ := excludeFilterReg.MatchString(name); mat {
+						mat, err := excludeFilterReg.MatchString(name)
+						if err != nil {
+							return nil, fmt.Errorf("proxy %d exclude-filter %q match failed: %w", idx, excludeFilterReg.String(), regexp2.SafeError(err))
+						}
+						if mat {
 							continue LOOP1
 						}
 					}
 				}
 				if len(filter) > 0 {
-					if mat, _ := filterReg.MatchString(name); !mat {
+					mat, err := filterReg.MatchString(name)
+					if err != nil {
+						return nil, fmt.Errorf("proxy %d filter %q match failed: %w", idx, filterReg.String(), regexp2.SafeError(err))
+					}
+					if !mat {
 						continue
 					}
 				}
@@ -455,7 +538,9 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
 				}
 
-				proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName))
+				proxyOptions := append([]adapter.ProxyOption{}, options...)
+				proxyOptions = append(proxyOptions, adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName))
+				proxy, err := adapter.ParseProxy(mapping, proxyOptions...)
 				if err != nil {
 					return nil, fmt.Errorf("proxy %d error: %w", idx, err)
 				}

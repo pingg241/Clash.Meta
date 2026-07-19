@@ -1,6 +1,8 @@
 package route
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -53,10 +55,16 @@ func upgradeCore(w http.ResponseWriter, r *http.Request) {
 }
 
 func updateUI(w http.ResponseWriter, r *http.Request) {
-	err := updater.DefaultUiUpdater.DownloadUI()
+	uiUpdater := updater.GetDefaultUIUpdater()
+	if uiUpdater == nil {
+		render.Status(r, http.StatusServiceUnavailable)
+		render.JSON(w, r, newError("UI updater is unavailable"))
+		return
+	}
+	err := uiUpdater.DownloadUIContext(r.Context())
 	if err != nil {
 		log.Warnln("%s", err)
-		render.Status(r, http.StatusInternalServerError)
+		render.Status(r, uiUpdateErrorStatus(err))
 		render.JSON(w, r, newError(fmt.Sprintf("%s", err)))
 		return
 	}
@@ -64,5 +72,18 @@ func updateUI(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, render.M{"status": "ok"})
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
+	}
+}
+
+func uiUpdateErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, updater.ErrUIUpdateBusy), errors.Is(err, updater.ErrUIUpdateStale):
+		return http.StatusConflict
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout
+	case errors.Is(err, context.Canceled):
+		return http.StatusRequestTimeout
+	default:
+		return http.StatusInternalServerError
 	}
 }

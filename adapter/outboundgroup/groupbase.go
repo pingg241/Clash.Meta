@@ -10,13 +10,15 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/regexp2"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/urltest"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
 
-	"github.com/dlclark/regexp2"
 	"golang.org/x/exp/slices"
+	"golang.org/x/sync/errgroup"
 )
 
 type GroupBase struct {
@@ -47,8 +49,8 @@ type GroupBaseOption struct {
 	Type           C.AdapterType
 	Hidden         bool
 	Icon           string
-	Filter         string
-	ExcludeFilter  string
+	FilterRegs     []*regexp2.Regexp
+	ExcludeFilters []*regexp2.Regexp
 	ExcludeType    string
 	TestTimeout    int
 	MaxFailedTimes int
@@ -62,28 +64,12 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		excludeTypeArray = strings.Split(opt.ExcludeType, "|")
 	}
 
-	var excludeFilterRegs []*regexp2.Regexp
-	if opt.ExcludeFilter != "" {
-		for _, excludeFilter := range strings.Split(opt.ExcludeFilter, "`") {
-			excludeFilterReg := regexp2.MustCompile(excludeFilter, regexp2.None)
-			excludeFilterRegs = append(excludeFilterRegs, excludeFilterReg)
-		}
-	}
-
-	var filterRegs []*regexp2.Regexp
-	if opt.Filter != "" {
-		for _, filter := range strings.Split(opt.Filter, "`") {
-			filterReg := regexp2.MustCompile(filter, regexp2.None)
-			filterRegs = append(filterRegs, filterReg)
-		}
-	}
-
 	gb := &GroupBase{
 		Base:              outbound.NewBase(outbound.BaseOption{Name: opt.Name, Type: opt.Type}),
 		hidden:            opt.Hidden,
 		icon:              opt.Icon,
-		filterRegs:        filterRegs,
-		excludeFilterRegs: excludeFilterRegs,
+		filterRegs:        opt.FilterRegs,
+		excludeFilterRegs: opt.ExcludeFilters,
 		excludeTypeArray:  excludeTypeArray,
 		providers:         opt.Providers,
 		failedTesting:     atomic.NewBool(false),
@@ -112,6 +98,14 @@ func (gb *GroupBase) Icon() string {
 
 func (gb *GroupBase) EmptyFallback() C.Proxy {
 	return gb.emptyFallback
+}
+
+func (gb *GroupBase) ProviderNames() []string {
+	names := make([]string, 0, len(gb.providers))
+	for _, provider := range gb.providers {
+		names = append(names, provider.Name())
+	}
+	return names
 }
 
 func (gb *GroupBase) Touch() {
@@ -164,7 +158,11 @@ func (gb *GroupBase) getProxiesSnapshot(touch bool) ([]C.Proxy, uint64) {
 			for _, filterReg := range gb.filterRegs {
 				for _, p := range pd.Proxies() {
 					name := p.Name()
-					if mat, _ := filterReg.MatchString(name); mat {
+					mat, err := filterReg.MatchString(name)
+					if err != nil {
+						return gb.onFilterError(providerVersions, filterReg, err)
+					}
+					if mat {
 						if _, ok := proxiesSet[name]; !ok {
 							proxiesSet[name] = struct{}{}
 							newProxies = append(newProxies, p)
@@ -185,7 +183,11 @@ func (gb *GroupBase) getProxiesSnapshot(touch bool) ([]C.Proxy, uint64) {
 		for _, filterReg := range gb.filterRegs {
 			for _, p := range proxies {
 				name := p.Name()
-				if mat, _ := filterReg.MatchString(name); mat {
+				mat, err := filterReg.MatchString(name)
+				if err != nil {
+					return gb.onFilterError(providerVersions, filterReg, err)
+				}
+				if mat {
 					if _, ok := proxiesSet[name]; !ok {
 						proxiesSet[name] = struct{}{}
 						newProxies = append(newProxies, p)
@@ -209,7 +211,11 @@ func (gb *GroupBase) getProxiesSnapshot(touch bool) ([]C.Proxy, uint64) {
 		for _, p := range proxies {
 			name := p.Name()
 			for _, excludeFilterReg := range gb.excludeFilterRegs {
-				if mat, _ := excludeFilterReg.MatchString(name); mat {
+				mat, err := excludeFilterReg.MatchString(name)
+				if err != nil {
+					return gb.onFilterError(providerVersions, excludeFilterReg, err)
+				}
+				if mat {
 					continue LOOP1
 				}
 			}
@@ -244,32 +250,81 @@ func (gb *GroupBase) getProxiesSnapshot(touch bool) ([]C.Proxy, uint64) {
 	return proxies, gb.proxiesRevision
 }
 
+func (gb *GroupBase) onFilterError(providerVersions []uint32, expression *regexp2.Regexp, err error) ([]C.Proxy, uint64) {
+	expression.ReportError(err, func(err error) {
+		log.Warnln("ProxyGroup %s regex %q match failed: %v", gb.Name(), expression.String(), regexp2.SafeError(err))
+	})
+	gb.providerVersions = providerVersions
+	if gb.providerProxies == nil {
+		gb.providerProxies = []C.Proxy{gb.EmptyFallback()}
+		gb.proxiesRevision++
+	}
+	return gb.providerProxies, gb.proxiesRevision
+}
+
 func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
-	var wg sync.WaitGroup
-	var lock sync.Mutex
 	mp := map[string]uint16{}
 	proxies := gb.GetProxies(false)
+	unique := make([]C.Proxy, 0, len(proxies))
+	identities := make(map[string]struct{}, len(proxies))
 	for _, proxy := range proxies {
-		proxy := proxy
-		wg.Add(1)
-		go func() {
-			delay, err := proxy.URLTest(ctx, url, expectedStatus)
-			if err == nil {
-				lock.Lock()
-				mp[proxy.Name()] = delay
-				lock.Unlock()
+		if identity, ok := urltest.Identity(proxy); ok {
+			if _, exists := identities[identity]; exists {
+				continue
 			}
-
-			wg.Done()
-		}()
+			identities[identity] = struct{}{}
+		}
+		unique = append(unique, proxy)
 	}
-	wg.Wait()
+
+	results := make(chan urltest.Result, len(unique))
+	submitted := 0
+	var testErrors []error
+	recordResult := func(result urltest.Result) {
+		if result.Err != nil {
+			testErrors = append(testErrors, fmt.Errorf("%s: %w", result.Proxy.Name(), result.Err))
+			return
+		}
+		mp[result.Proxy.Name()] = result.Delay
+	}
+	drainCompleted := func() {
+		for {
+			select {
+			case result := <-results:
+				recordResult(result)
+			default:
+				return
+			}
+		}
+	}
+	for _, proxy := range unique {
+		if err := urltest.Submit(ctx, proxy, url, expectedStatus, results); err != nil {
+			drainCompleted()
+			return mp, fmt.Errorf("get delay: admission failed: %w", err)
+		}
+		submitted++
+	}
+
+	for i := 0; i < submitted; i++ {
+		select {
+		case result := <-results:
+			recordResult(result)
+		case <-ctx.Done():
+			drainCompleted()
+			return mp, fmt.Errorf("get delay: %w", ctx.Err())
+		}
+	}
 
 	if len(mp) == 0 {
-		return mp, fmt.Errorf("get delay: all proxies timeout")
-	} else {
-		return mp, nil
+		if err := errors.Join(testErrors...); err != nil {
+			return mp, fmt.Errorf("get delay: all proxies failed: %w", err)
+		}
+		return mp, errors.New("get delay: no proxies available")
 	}
+	if err := errors.Join(testErrors...); err != nil {
+		log.Debugln("ProxyGroup %s delay test completed with %d errors", gb.Name(), len(testErrors))
+	}
+	return mp, nil
 }
 
 func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func()) {
@@ -281,57 +336,62 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		return
 	}
 
+	if strings.Contains(err.Error(), "connection refused") {
+		gb.triggerHealthCheck(fn)
+		return
+	}
+
+	trigger := false
+	gb.failedTestMux.Lock()
+	gb.failedTimes++
+	if gb.failedTimes == 1 {
+		log.Debugln("ProxyGroup: %s first failed", gb.Name())
+		gb.failedTime = time.Now()
+	} else if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
+		gb.failedTimes = 0
+	} else {
+		log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
+		trigger = gb.failedTimes >= gb.maxFailedTimes
+	}
+	gb.failedTestMux.Unlock()
+	if trigger {
+		log.Warnln("because %s failed multiple times, activate health check", gb.Name())
+		gb.triggerHealthCheck(fn)
+	}
+}
+
+func (gb *GroupBase) triggerHealthCheck(fn func()) {
+	if !gb.failedTesting.CompareAndSwap(false, true) {
+		return
+	}
 	go func() {
-		if strings.Contains(err.Error(), "connection refused") {
-			fn()
-			return
-		}
-
-		gb.failedTestMux.Lock()
-		defer gb.failedTestMux.Unlock()
-
-		gb.failedTimes++
-		if gb.failedTimes == 1 {
-			log.Debugln("ProxyGroup: %s first failed", gb.Name())
-			gb.failedTime = time.Now()
-		} else {
-			if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
-				gb.failedTimes = 0
-				return
-			}
-
-			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
-			if gb.failedTimes >= gb.maxFailedTimes {
-				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
-				fn()
-			}
-		}
+		defer func() {
+			gb.failedTestMux.Lock()
+			gb.failedTimes = 0
+			gb.failedTestMux.Unlock()
+			gb.failedTesting.Store(false)
+		}()
+		fn()
 	}()
 }
 
 func (gb *GroupBase) healthCheck() {
-	if gb.failedTesting.Load() {
-		return
-	}
-
-	gb.failedTesting.Store(true)
-	wg := sync.WaitGroup{}
+	b := new(errgroup.Group)
+	b.SetLimit(4)
 	for _, proxyProvider := range gb.providers {
-		wg.Add(1)
 		proxyProvider := proxyProvider
-		go func() {
-			defer wg.Done()
+		b.Go(func() error {
 			proxyProvider.HealthCheck()
-		}()
+			return nil
+		})
 	}
-
-	wg.Wait()
-	gb.failedTesting.Store(false)
-	gb.failedTimes = 0
+	_ = b.Wait()
 }
 
 func (gb *GroupBase) onDialSuccess() {
+	gb.failedTestMux.Lock()
 	if !gb.failedTesting.Load() {
 		gb.failedTimes = 0
 	}
+	gb.failedTestMux.Unlock()
 }

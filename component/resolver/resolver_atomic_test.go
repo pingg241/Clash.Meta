@@ -76,8 +76,8 @@ func TestProxyServerHostResolverConcurrentSwap(t *testing.T) {
 
 func TestLookupIPWithResolverFamilyUsesRequestedFamily(t *testing.T) {
 	previousDisableIPv6 := DisableIPv6
-	DisableIPv6 = false
-	t.Cleanup(func() { DisableIPv6 = previousDisableIPv6 })
+	SetDisableIPv6(false)
+	t.Cleanup(func() { SetDisableIPv6(previousDisableIPv6) })
 
 	tests := []struct {
 		name       string

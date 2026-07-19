@@ -1,8 +1,9 @@
 package common
 
 import (
+	"errors"
+
 	"github.com/metacubex/mihomo/component/geodata"
-	"github.com/metacubex/mihomo/component/mmdb"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
@@ -13,6 +14,7 @@ type ASN struct {
 	adapter     string
 	noResolveIP bool
 	isSourceIP  bool
+	runtime     *geodata.Runtime
 }
 
 func (a *ASN) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
@@ -28,7 +30,7 @@ func (a *ASN) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, strin
 		return false, ""
 	}
 
-	asn, aso := mmdb.ASNInstance().LookupASN(ip.AsSlice())
+	asn, aso := a.runtime.LookupASN(ip.AsSlice())
 	if a.isSourceIP {
 		metadata.SrcIPASN = asn + " " + aso
 	} else {
@@ -58,7 +60,14 @@ func (a *ASN) GetASN() string {
 }
 
 func NewIPASN(asn string, adapter string, isSrc, noResolveIP bool) (*ASN, error) {
-	if err := geodata.InitASN(); err != nil {
+	return NewIPASNWithRuntime(geodata.ActiveRuntime(), asn, adapter, isSrc, noResolveIP)
+}
+
+func NewIPASNWithRuntime(runtime *geodata.Runtime, asn string, adapter string, isSrc, noResolveIP bool) (*ASN, error) {
+	if runtime == nil {
+		return nil, errors.New("GEO runtime is unavailable")
+	}
+	if err := runtime.EnsureASN(); err != nil {
 		log.Errorln("can't initial ASN: %s", err)
 		return nil, err
 	}
@@ -69,6 +78,7 @@ func NewIPASN(asn string, adapter string, isSrc, noResolveIP bool) (*ASN, error)
 		adapter:     adapter,
 		noResolveIP: noResolveIP,
 		isSourceIP:  isSrc,
+		runtime:     runtime,
 	}, nil
 }
 

@@ -43,6 +43,35 @@ type option struct {
 	netDialer     NetDialer
 }
 
+type defaultOptionsContextKey struct{}
+
+type defaultOptions struct {
+	interfaceName string
+	routingMark   int
+}
+
+// WithDefaultOptions installs generation-local socket defaults. Explicit
+// dialer options still take precedence over these values.
+func WithDefaultOptions(ctx context.Context, interfaceName string, routingMark int) context.Context {
+	return context.WithValue(ctx, defaultOptionsContextKey{}, defaultOptions{
+		interfaceName: interfaceName,
+		routingMark:   routingMark,
+	})
+}
+
+func applyContextDefaults(ctx context.Context, opt *option) {
+	defaults, ok := ctx.Value(defaultOptionsContextKey{}).(defaultOptions)
+	if !ok {
+		return
+	}
+	if opt.interfaceName == "" {
+		opt.interfaceName = defaults.interfaceName
+	}
+	if opt.routingMark == 0 {
+		opt.routingMark = defaults.routingMark
+	}
+}
+
 type Option func(opt *option)
 
 func WithInterface(name string) Option {

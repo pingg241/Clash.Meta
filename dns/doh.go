@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -68,13 +69,14 @@ type dnsOverHTTPS struct {
 	dialer         *dnsDialer
 	addr           string
 	skipCertVerify bool
+	certPool       *x509.CertPool
 }
 
 // type check
 var _ dnsClient = (*dnsOverHTTPS)(nil)
 
 // newDoH returns the DNS-over-HTTPS Upstream.
-func newDoHClient(urlString string, r *Resolver, preferH3 bool, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string) dnsClient {
+func newDoHClient(urlString string, r *Resolver, preferH3 bool, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string, certPools ...*x509.CertPool) dnsClient {
 	u, _ := url.Parse(urlString)
 	httpVersions := DefaultHTTPVersions
 	if preferH3 {
@@ -94,6 +96,9 @@ func newDoHClient(urlString string, r *Resolver, preferH3 bool, params map[strin
 			TokenStore:      newQUICTokenStore(),
 		},
 		httpVersions: httpVersions,
+	}
+	if len(certPools) > 0 {
+		doh.certPool = certPools[0]
 	}
 
 	if params["skip-cert-verify"] == "true" {
@@ -233,11 +238,6 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	}
 	defer httpResp.Body.Close()
 
-	body, err := io.ReadAll(httpResp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", doh.url, err)
-	}
-
 	if httpResp.StatusCode != http.StatusOK {
 		return nil,
 			fmt.Errorf(
@@ -247,16 +247,31 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 				doh.url,
 			)
 	}
+	if httpResp.ContentLength > MaxMsgSize {
+		return nil, fmt.Errorf(
+			"response from %s is too large: content length %d exceeds %d bytes",
+			doh.url,
+			httpResp.ContentLength,
+			MaxMsgSize,
+		)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxMsgSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", doh.url, err)
+	}
+	if len(body) > MaxMsgSize {
+		return nil, fmt.Errorf(
+			"response from %s exceeds the maximum size of %d bytes",
+			doh.url,
+			MaxMsgSize,
+		)
+	}
 
 	resp = &D.Msg{}
 	err = resp.Unpack(body)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"unpacking response from %s: body is %s: %w",
-			doh.url,
-			body,
-			err,
-		)
+		return nil, fmt.Errorf("unpacking response from %s: %w", doh.url, err)
 	}
 
 	if resp.Id != req.Id {
@@ -405,6 +420,7 @@ func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripp
 			MinVersion:             tls.VersionTLS12,
 			SessionTicketsDisabled: false,
 		},
+		CertPool: doh.certPool,
 	})
 	if err != nil {
 		return nil, err
@@ -609,35 +625,74 @@ func (doh *dnsOverHTTPS) probeH3(
 	probeTLSCfg.VerifyPeerCertificate = nil
 	probeTLSCfg.VerifyConnection = nil
 
-	// Run probeQUIC and probeTLS in parallel and see which one is faster.
-	chQuic := make(chan error, 1)
-	chTLS := make(chan error, 1)
-	go doh.probeQUIC(ctx, addr, probeTLSCfg, chQuic)
-	go doh.probeTLS(ctx, probeTLSCfg, chTLS)
-
-	select {
-	case quicErr := <-chQuic:
-		if quicErr != nil {
+	result, err := raceH3Probes(
+		ctx,
+		func(probeCtx context.Context, result chan<- error) {
+			doh.probeQUIC(probeCtx, addr, probeTLSCfg, result)
+		},
+		func(probeCtx context.Context, result chan<- error) {
+			doh.probeTLS(probeCtx, probeTLSCfg, result)
+		},
+	)
+	if err != nil {
+		return "", err
+	}
+	if result.quic {
+		if result.err != nil {
 			// QUIC failed, return error since HTTP3 was not preferred.
-			return "", quicErr
+			return "", result.err
 		}
 
 		// Return immediately, QUIC was faster.
-		return addr, quicErr
-	case tlsErr := <-chTLS:
-		if tlsErr != nil {
-			// Return immediately, TLS failed.
-			log.Debugln("probing TLS: %v", tlsErr)
-			return addr, nil
-		}
+		return addr, nil
+	}
+	if result.err != nil {
+		// Return immediately, TLS failed.
+		log.Debugln("probing TLS: %v", result.err)
+		return addr, nil
+	}
 
-		return "", errors.New("TLS was faster than QUIC, prefer it")
+	return "", errors.New("TLS was faster than QUIC, prefer it")
+}
+
+type h3Probe func(context.Context, chan<- error)
+
+type h3ProbeResult struct {
+	quic bool
+	err  error
+}
+
+func raceH3Probes(ctx context.Context, probeQUIC, probeTLS h3Probe) (h3ProbeResult, error) {
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := probeCtx.Err(); err != nil {
+		return h3ProbeResult{}, err
+	}
+
+	chQuic := make(chan error, 1)
+	chTLS := make(chan error, 1)
+	go probeQUIC(probeCtx, chQuic)
+	go probeTLS(probeCtx, chTLS)
+
+	select {
+	case err := <-chQuic:
+		if ctxErr := probeCtx.Err(); ctxErr != nil {
+			return h3ProbeResult{}, ctxErr
+		}
+		return h3ProbeResult{quic: true, err: err}, nil
+	case err := <-chTLS:
+		if ctxErr := probeCtx.Err(); ctxErr != nil {
+			return h3ProbeResult{}, ctxErr
+		}
+		return h3ProbeResult{err: err}, nil
+	case <-probeCtx.Done():
+		return h3ProbeResult{}, probeCtx.Err()
 	}
 }
 
 // probeQUIC attempts to establish a QUIC connection to the specified address.
 // We run probeQUIC and probeTLS in parallel and see which one is faster.
-func (doh *dnsOverHTTPS) probeQUIC(ctx context.Context, addr string, tlsConfig *tls.Config, ch chan error) {
+func (doh *dnsOverHTTPS) probeQUIC(ctx context.Context, addr string, tlsConfig *tls.Config, ch chan<- error) {
 	startTime := time.Now()
 	conn, err := doh.dialQuic(ctx, addr, tlsConfig, doh.getQUICConfig())
 	if err != nil {
@@ -656,7 +711,7 @@ func (doh *dnsOverHTTPS) probeQUIC(ctx context.Context, addr string, tlsConfig *
 
 // probeTLS attempts to establish a TLS connection to the specified address. We
 // run probeQUIC and probeTLS in parallel and see which one is faster.
-func (doh *dnsOverHTTPS) probeTLS(ctx context.Context, tlsConfig *tls.Config, ch chan error) {
+func (doh *dnsOverHTTPS) probeTLS(ctx context.Context, tlsConfig *tls.Config, ch chan<- error) {
 	startTime := time.Now()
 
 	conn, err := doh.tlsDial(ctx, "tcp", tlsConfig)

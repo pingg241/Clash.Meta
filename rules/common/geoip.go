@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/geodata/router"
-	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -22,6 +22,13 @@ type GEOIP struct {
 	adapter     string
 	noResolveIP bool
 	isSourceIP  bool
+	runtime     *geodata.Runtime
+	matcher     atomic.Pointer[geoIPMatcherState]
+}
+
+type geoIPMatcherState struct {
+	generation uint64
+	matcher    router.IPMatcher
 }
 
 var _ C.Rule = (*GEOIP)(nil)
@@ -50,7 +57,7 @@ func (g *GEOIP) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, str
 		return g.isLan(ip), g.adapter
 	}
 
-	if geodata.GeodataMode() {
+	if g.runtime.Mode() {
 		if g.isSourceIP {
 			if slices.Contains(metadata.SrcGeoIP, g.country) {
 				return true, g.adapter
@@ -84,7 +91,7 @@ func (g *GEOIP) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, str
 			return slices.Contains(metadata.DstGeoIP, g.country), g.adapter
 		}
 	}
-	codes := mmdb.IPInstance().LookupCode(ip.AsSlice())
+	codes := g.runtime.LookupCountryCodes(ip.AsSlice())
 	if g.isSourceIP {
 		metadata.SrcGeoIP = codes
 	} else {
@@ -106,7 +113,7 @@ func (g *GEOIP) MatchIp(ip netip.Addr) bool {
 		return g.isLan(ip)
 	}
 
-	if geodata.GeodataMode() {
+	if g.runtime.Mode() {
 		matcher, err := g.getIPMatcher()
 		if err != nil {
 			return false
@@ -114,7 +121,7 @@ func (g *GEOIP) MatchIp(ip netip.Addr) bool {
 		return matcher.Match(ip)
 	}
 
-	codes := mmdb.IPInstance().LookupCode(ip.AsSlice())
+	codes := g.runtime.LookupCountryCodes(ip.AsSlice())
 	return slices.Contains(codes, g.country)
 }
 
@@ -132,7 +139,7 @@ func (g dnsFallbackFilter) MatchIp(ip netip.Addr) bool {
 		return !g.isLan(ip)
 	}
 
-	if geodata.GeodataMode() {
+	if g.runtime.Mode() {
 		matcher, err := g.getIPMatcher()
 		if err != nil {
 			return false
@@ -140,7 +147,7 @@ func (g dnsFallbackFilter) MatchIp(ip netip.Addr) bool {
 		return !matcher.Match(ip)
 	}
 
-	codes := mmdb.IPInstance().LookupCode(ip.AsSlice())
+	codes := g.runtime.LookupCountryCodes(ip.AsSlice())
 	return !slices.Contains(codes, g.country)
 }
 
@@ -174,17 +181,22 @@ func (g *GEOIP) GetCountry() string {
 }
 
 func (g *GEOIP) GetIPMatcher() (router.IPMatcher, error) {
-	if geodata.GeodataMode() {
+	if g.runtime.Mode() {
 		return g.getIPMatcher()
 	}
 	return nil, errors.New("not geodata mode")
 }
 
 func (g *GEOIP) getIPMatcher() (router.IPMatcher, error) {
-	geoIPMatcher, err := geodata.LoadGeoIPMatcher(g.country)
+	generation := g.runtime.Generation()
+	if cached := g.matcher.Load(); cached != nil && cached.generation == generation {
+		return cached.matcher, nil
+	}
+	geoIPMatcher, err := g.runtime.LoadGeoIPMatcher(g.country)
 	if err != nil {
 		return nil, fmt.Errorf("[GeoIP] %w", err)
 	}
+	g.matcher.Store(&geoIPMatcherState{generation: g.runtime.Generation(), matcher: geoIPMatcher})
 	return geoIPMatcher, nil
 
 }
@@ -202,6 +214,13 @@ func (g *GEOIP) GetRecodeSize() int {
 }
 
 func NewGEOIP(country string, adapter string, isSrc, noResolveIP bool) (*GEOIP, error) {
+	return NewGEOIPWithRuntime(geodata.ActiveRuntime(), country, adapter, isSrc, noResolveIP)
+}
+
+func NewGEOIPWithRuntime(runtime *geodata.Runtime, country string, adapter string, isSrc, noResolveIP bool) (*GEOIP, error) {
+	if runtime == nil {
+		return nil, errors.New("GEO runtime is unavailable")
+	}
 	country = strings.ToLower(country)
 
 	geoip := &GEOIP{
@@ -210,18 +229,19 @@ func NewGEOIP(country string, adapter string, isSrc, noResolveIP bool) (*GEOIP, 
 		adapter:     adapter,
 		noResolveIP: noResolveIP,
 		isSourceIP:  isSrc,
+		runtime:     runtime,
 	}
 
 	if country == "lan" {
 		return geoip, nil
 	}
 
-	if err := geodata.InitGeoIP(); err != nil {
+	if err := runtime.EnsureGeoIP(); err != nil {
 		log.Errorln("can't initial GeoIP: %s", err)
 		return nil, err
 	}
 
-	if geodata.GeodataMode() {
+	if runtime.Mode() {
 		geoIPMatcher, err := geoip.getIPMatcher() // test load
 		if err != nil {
 			return nil, err

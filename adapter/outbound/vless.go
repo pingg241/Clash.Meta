@@ -159,6 +159,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		if v.option.TLS {
 			wsOpts.TLS = true
 			wsOpts.TLSConfig, err = ca.GetTLSConfig(ca.Option{
+				CertPool: v.option.CertPool,
 				TLSConfig: &tls.Config{
 					ServerName:         host,
 					InsecureSkipVerify: v.option.SkipCertVerify,
@@ -269,6 +270,7 @@ func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 		host, _, _ := net.SplitHostPort(v.addr)
 
 		tlsOpts := vmess.TLSConfig{
+			CertPool:          v.option.CertPool,
 			Host:              host,
 			SkipCertVerify:    v.option.SkipCertVerify,
 			FingerPrint:       v.option.Fingerprint,
@@ -506,6 +508,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 		var tlsConfig *vmess.TLSConfig
 		if option.TLS {
 			tlsConfig = &vmess.TLSConfig{
+				CertPool:          option.CertPool,
 				Host:              option.ServerName,
 				SkipCertVerify:    option.SkipCertVerify,
 				FingerPrint:       option.Fingerprint,
@@ -590,6 +593,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 				func(ctx context.Context, cfg *quic.Config) (*quic.Conn, error) {
 					host, _, _ := net.SplitHostPort(v.addr)
 					tlsOpts := &vmess.TLSConfig{
+						CertPool:          v.option.CertPool,
 						Host:              host,
 						SkipCertVerify:    v.option.SkipCertVerify,
 						FingerPrint:       v.option.Fingerprint,
@@ -701,6 +705,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 							host, _, _ := net.SplitHostPort(downloadAddr)
 
 							tlsOpts := vmess.TLSConfig{
+								CertPool:          v.option.CertPool,
 								Host:              host,
 								SkipCertVerify:    downloadSkipCertVerify,
 								FingerPrint:       downloadFingerprint,
@@ -728,6 +733,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 					func(ctx context.Context, cfg *quic.Config) (*quic.Conn, error) {
 						host, _, _ := net.SplitHostPort(downloadAddr)
 						tlsOpts := &vmess.TLSConfig{
+							CertPool:          v.option.CertPool,
 							Host:              host,
 							SkipCertVerify:    downloadSkipCertVerify,
 							FingerPrint:       downloadFingerprint,

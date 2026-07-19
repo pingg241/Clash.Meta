@@ -122,6 +122,7 @@ func NewTrustTunnel(option TrustTunnelOption) (*TrustTunnel, error) {
 		return nil, err
 	}
 	tlsConfig := &vmess.TLSConfig{
+		CertPool:          option.CertPool,
 		Host:              option.SNI,
 		SkipCertVerify:    option.SkipCertVerify,
 		NextProtos:        option.ALPN,

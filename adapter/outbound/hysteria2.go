@@ -165,6 +165,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	}
 
 	tlsConfig, err := ca.GetTLSConfig(ca.Option{
+		CertPool: option.CertPool,
 		TLSConfig: &tls.Config{
 			ServerName:         serverName,
 			InsecureSkipVerify: option.SkipCertVerify,
@@ -264,6 +265,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 
 	if option.RealmOpts.Enable {
 		httpTLSClientConfig, err := ca.GetTLSConfig(ca.Option{
+			CertPool: option.CertPool,
 			TLSConfig: &tls.Config{
 				ServerName:         option.RealmOpts.SNI,
 				InsecureSkipVerify: option.RealmOpts.SkipCertVerify,
@@ -297,7 +299,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 				return resolver.LookupIPWithResolverFamily(
 					ctx,
 					host,
-					resolver.ProxyServerHostResolver(),
+					resolver.ProxyServerHostResolverFromContext(ctx),
 					ipv4,
 					ipv6,
 				)

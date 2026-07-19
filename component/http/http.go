@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
@@ -18,15 +19,21 @@ import (
 )
 
 var (
-	ua string
+	ua = atomic.NewTypedValue("")
 )
 
+type userAgentContextKey struct{}
+
 func UA() string {
-	return ua
+	return ua.Load()
 }
 
 func SetUA(UA string) {
-	ua = UA
+	ua.Store(UA)
+}
+
+func WithUserAgent(ctx context.Context, userAgent string) context.Context {
+	return context.WithValue(ctx, userAgentContextKey{}, userAgent)
 }
 
 func HttpRequest(ctx context.Context, url, method string, header map[string][]string, body io.Reader, options ...Option) (*http.Response, error) {
@@ -52,7 +59,11 @@ func HttpRequest(ctx context.Context, url, method string, header map[string][]st
 	}
 
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", UA())
+		userAgent := UA()
+		if candidate, ok := ctx.Value(userAgentContextKey{}).(string); ok {
+			userAgent = candidate
+		}
+		req.Header.Set("User-Agent", userAgent)
 	}
 
 	if user := urlRes.User; user != nil {
@@ -62,7 +73,7 @@ func HttpRequest(ctx context.Context, url, method string, header map[string][]st
 
 	req = req.WithContext(ctx)
 
-	tlsConfig, err := ca.GetTLSConfig(opt.caOption)
+	tlsConfig, err := ca.GetTLSConfigContext(ctx, opt.caOption)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +89,7 @@ func HttpRequest(ctx context.Context, url, method string, header map[string][]st
 			if opt.dialer != nil {
 				return opt.dialer.DialContext(ctx, network, address)
 			}
-			if conn, err := inner.HandleTcp(inner.GetTunnel(), address, opt.specialProxy); err == nil {
+			if conn, err := inner.HandleTcpContext(ctx, inner.GetTunnel(), address, opt.specialProxy); err == nil {
 				return conn, nil
 			}
 			return dialer.DialContext(ctx, network, address)

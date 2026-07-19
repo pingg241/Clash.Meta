@@ -1,6 +1,7 @@
 package shadowsocks
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -27,7 +28,25 @@ type Listener struct {
 
 var _listener *Listener
 
-func New(config LC.ShadowsocksServer, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+func New(config LC.ShadowsocksServer, tunnel C.Tunnel, additions ...inbound.Addition) (result *Listener, err error) {
+	var sl *Listener
+	committed := false
+	defer func() {
+		if committed || sl == nil {
+			return
+		}
+		var closeErr error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					closeErr = fmt.Errorf("close partial Shadowsocks listener panic: %v", recovered)
+				}
+			}()
+			closeErr = sl.Close()
+		}()
+		err = errors.Join(err, closeErr)
+		result = nil
+	}()
 	pickCipher, err := core.PickCipher(config.Cipher, nil, config.Password)
 	if err != nil {
 		return nil, err
@@ -43,8 +62,7 @@ func New(config LC.ShadowsocksServer, tunnel C.Tunnel, additions ...inbound.Addi
 		return nil, err
 	}
 
-	sl := &Listener{config: config, pickCipher: pickCipher, handler: h}
-	_listener = sl
+	sl = &Listener{config: config, pickCipher: pickCipher, handler: h}
 
 	if config.SimpleObfs.Enable {
 		switch config.SimpleObfs.Mode {
@@ -90,18 +108,28 @@ func New(config LC.ShadowsocksServer, tunnel C.Tunnel, additions ...inbound.Addi
 		}()
 	}
 
+	_listener = sl
+	committed = true
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.closed = true
 	var retErr error
-	for _, lis := range l.listeners {
+	listeners := l.listeners
+	udpListeners := l.udpListeners
+	l.listeners = nil
+	l.udpListeners = nil
+	for _, lis := range listeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err
 		}
 	}
-	for _, lis := range l.udpListeners {
+	for _, lis := range udpListeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err

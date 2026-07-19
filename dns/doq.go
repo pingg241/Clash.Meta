@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -61,13 +62,14 @@ type dnsOverQUIC struct {
 	addr           string
 	dialer         *dnsDialer
 	skipCertVerify bool
+	certPool       *x509.CertPool
 }
 
 // type check
 var _ dnsClient = (*dnsOverQUIC)(nil)
 
 // newDoQ returns the DNS-over-QUIC Upstream.
-func newDoQ(addr string, resolver *Resolver, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string) *dnsOverQUIC {
+func newDoQ(addr string, resolver *Resolver, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string, certPools ...*x509.CertPool) *dnsOverQUIC {
 	doq := &dnsOverQUIC{
 		addr:   addr,
 		dialer: newDNSDialer(resolver, proxyAdapter, proxyName),
@@ -75,6 +77,9 @@ func newDoQ(addr string, resolver *Resolver, params map[string]string, proxyAdap
 			KeepAlivePeriod: QUICKeepAlivePeriod,
 			TokenStore:      newQUICTokenStore(),
 		},
+	}
+	if len(certPools) > 0 {
+		doq.certPool = certPools[0]
 	}
 
 	if params["skip-cert-verify"] == "true" {
@@ -348,6 +353,7 @@ func (doq *dnsOverQUIC) openConnection(ctx context.Context) (quicConn *quic.Conn
 			},
 			SessionTicketsDisabled: false,
 		},
+		CertPool: doq.certPool,
 	})
 	if err != nil {
 		return nil, err

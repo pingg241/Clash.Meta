@@ -1,6 +1,7 @@
 package listener
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -12,7 +13,6 @@ import (
 	"github.com/metacubex/mihomo/listener/http"
 	"github.com/metacubex/mihomo/listener/mixed"
 	"github.com/metacubex/mihomo/listener/redir"
-	embedSS "github.com/metacubex/mihomo/listener/shadowsocks"
 	"github.com/metacubex/mihomo/listener/sing_shadowsocks"
 	"github.com/metacubex/mihomo/listener/sing_tun"
 	"github.com/metacubex/mihomo/listener/sing_vmess"
@@ -59,6 +59,7 @@ var (
 	vmessMux   sync.Mutex
 	tuicMux    sync.Mutex
 	configMux  sync.RWMutex
+	legacyMux  sync.Mutex
 
 	LastTunConf  LC.Tun
 	LastTuicConf LC.TuicServer
@@ -75,6 +76,12 @@ type Ports struct {
 }
 
 func GetTunConf() LC.Tun {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	return getTunConf()
+}
+
+func getTunConf() LC.Tun {
 	tunMux.Lock()
 	defer tunMux.Unlock()
 	if tunLister == nil {
@@ -84,6 +91,12 @@ func GetTunConf() LC.Tun {
 }
 
 func GetTuicConf() LC.TuicServer {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	return getTuicConf()
+}
+
+func getTuicConf() LC.TuicServer {
 	tuicMux.Lock()
 	defer tuicMux.Unlock()
 	if tuicListener == nil {
@@ -93,24 +106,50 @@ func GetTuicConf() LC.TuicServer {
 }
 
 func AllowLan() bool {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	return allowLanValue()
+}
+
+func allowLanValue() bool {
 	configMux.RLock()
 	defer configMux.RUnlock()
 	return allowLan
 }
 
 func BindAddress() string {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	return bindAddressValue()
+}
+
+func bindAddressValue() string {
 	configMux.RLock()
 	defer configMux.RUnlock()
 	return bindAddress
 }
 
 func SetAllowLan(al bool) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	setAllowLan(al)
+}
+
+func setAllowLan(al bool) {
 	configMux.Lock()
 	defer configMux.Unlock()
 	allowLan = al
 }
 
 func SetBindAddress(host string) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	setBindAddress(host)
+}
+
+func setBindAddress(host string) {
 	configMux.Lock()
 	defer configMux.Unlock()
 	bindAddress = host
@@ -123,100 +162,127 @@ func currentAddress(port int) string {
 }
 
 func ReCreateHTTP(port int, tunnel C.Tunnel) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	if err := reCreateHTTP(port, tunnel); err != nil {
+		log.Errorln("Start HTTP server error: %s", err.Error())
+	}
+}
+
+func reCreateHTTP(port int, tunnel C.Tunnel) error {
 	httpMux.Lock()
 	defer httpMux.Unlock()
-
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("Start HTTP server error: %s", err.Error())
-		}
-	}()
 
 	addr := currentAddress(port)
 
 	if httpListener != nil {
 		if httpListener.RawAddress() == addr {
-			return
+			return nil
 		}
-		httpListener.Close()
-		httpListener = nil
 	}
 
 	if portIsZero(addr) {
-		return
+		if httpListener == nil {
+			return nil
+		}
+		err := httpListener.Close()
+		httpListener = nil
+		return err
 	}
 
-	httpListener, err = http.New(addr, tunnel)
-	if err != nil {
-		log.Errorln("Start HTTP server error: %s", err.Error())
-		return
+	oldListener := httpListener
+	if err := replaceListener(
+		oldListener,
+		oldListener != nil,
+		func() (*http.Listener, error) { return http.New(addr, tunnel) },
+		func() { httpListener = nil },
+		func(listener *http.Listener) { httpListener = listener },
+	); err != nil {
+		return err
 	}
 
 	log.Infoln("HTTP proxy listening at: %s", httpListener.Address())
+	return nil
 }
 
 func ReCreateSocks(port int, tunnel C.Tunnel) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	if err := reCreateSocks(port, tunnel); err != nil {
+		log.Errorln("Start SOCKS server error: %s", err.Error())
+	}
+}
+
+func reCreateSocks(port int, tunnel C.Tunnel) error {
 	socksMux.Lock()
 	defer socksMux.Unlock()
 
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("Start SOCKS server error: %s", err.Error())
-		}
-	}()
-
 	addr := currentAddress(port)
 
-	if socksListener != nil {
-		if socksListener.RawAddress() != addr {
-			socksListener.Close()
-			socksListener = nil
-		}
-	}
-
-	if socksUDPListener != nil {
-		if socksUDPListener.RawAddress() != addr {
-			socksUDPListener.Close()
-			socksUDPListener = nil
-		}
-	}
-
-	if socksListener != nil && socksUDPListener != nil {
-		return
-	}
-	if socksListener != nil {
-		_ = socksListener.Close()
-		socksListener = nil
-	}
-	if socksUDPListener != nil {
-		_ = socksUDPListener.Close()
-		socksUDPListener = nil
+	if socksListener != nil && socksUDPListener != nil &&
+		socksListener.RawAddress() == addr && socksUDPListener.RawAddress() == addr {
+		return nil
 	}
 
 	if portIsZero(addr) {
-		return
+		var err error
+		if socksListener != nil {
+			err = errors.Join(err, socksListener.Close())
+			socksListener = nil
+		}
+		if socksUDPListener != nil {
+			err = errors.Join(err, socksUDPListener.Close())
+			socksUDPListener = nil
+		}
+		return err
 	}
 
-	tcpListener, err := socks.New(addr, tunnel)
-	if err != nil {
-		return
+	oldTCP := socksListener
+	oldUDP := socksUDPListener
+	create := func() (*socks.Listener, *socks.UDPListener, error) {
+		tcpListener, err := socks.New(addr, tunnel)
+		if err != nil {
+			return nil, nil, err
+		}
+		udpListener, err := socks.NewUDP(addr, tunnel)
+		if err != nil {
+			_ = tcpListener.Close()
+			return nil, nil, err
+		}
+		return tcpListener, udpListener, nil
 	}
-
-	udpListener, err := socks.NewUDP(addr, tunnel)
-	if err != nil {
-		tcpListener.Close()
-		return
+	if err := replaceListenerPair(
+		oldTCP,
+		oldTCP != nil,
+		oldUDP,
+		oldUDP != nil,
+		create,
+		func() {
+			socksListener = nil
+			socksUDPListener = nil
+		},
+		func(tcpListener *socks.Listener, udpListener *socks.UDPListener) {
+			socksListener = tcpListener
+			socksUDPListener = udpListener
+		},
+	); err != nil {
+		return err
 	}
-
-	socksListener = tcpListener
-	socksUDPListener = udpListener
 
 	log.Infoln("SOCKS proxy listening at: %s", socksListener.Address())
+	return nil
 }
 
 func ReCreateRedir(port int, tunnel C.Tunnel) error {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	return reCreateRedir(port, tunnel)
+}
+
+func reCreateRedir(port int, tunnel C.Tunnel) error {
 	redirMux.Lock()
 	defer redirMux.Unlock()
 
@@ -225,187 +291,218 @@ func ReCreateRedir(port int, tunnel C.Tunnel) error {
 		redirListener.RawAddress() == addr && redirUDPListener.RawAddress() == addr {
 		return nil
 	}
-	if redirListener != nil {
-		_ = redirListener.Close()
-		redirListener = nil
-	}
-	if redirUDPListener != nil {
-		_ = redirUDPListener.Close()
-		redirUDPListener = nil
-	}
 	if portIsZero(addr) {
-		return nil
+		var err error
+		if redirListener != nil {
+			err = errors.Join(err, redirListener.Close())
+			redirListener = nil
+		}
+		if redirUDPListener != nil {
+			err = errors.Join(err, redirUDPListener.Close())
+			redirUDPListener = nil
+		}
+		return err
 	}
 
-	tcpListener, err := redir.New(addr, tunnel)
-	if err != nil {
-		log.Errorln("Start Redir server error: %s", err.Error())
+	oldTCP := redirListener
+	oldUDP := redirUDPListener
+	create := func() (*redir.Listener, *tproxy.UDPListener, error) {
+		tcpListener, err := redir.New(addr, tunnel)
+		if err != nil {
+			return nil, nil, err
+		}
+		udpListener, err := tproxy.NewUDP(addr, tunnel)
+		if err != nil {
+			_ = tcpListener.Close()
+			return nil, nil, err
+		}
+		return tcpListener, udpListener, nil
+	}
+	if err := replaceListenerPair(
+		oldTCP,
+		oldTCP != nil,
+		oldUDP,
+		oldUDP != nil,
+		create,
+		func() {
+			redirListener = nil
+			redirUDPListener = nil
+		},
+		func(tcpListener *redir.Listener, udpListener *tproxy.UDPListener) {
+			redirListener = tcpListener
+			redirUDPListener = udpListener
+		},
+	); err != nil {
 		return err
 	}
-	udpListener, err := tproxy.NewUDP(addr, tunnel)
-	if err != nil {
-		_ = tcpListener.Close()
-		log.Errorln("Start Redir UDP server error: %s", err.Error())
-		return err
-	}
-	redirListener = tcpListener
-	redirUDPListener = udpListener
 	log.Infoln("Redirect proxy listening at: %s", redirListener.Address())
 	return nil
 }
 
 func ReCreateShadowSocks(shadowSocksConfig string, tunnel C.Tunnel) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	if err := reCreateShadowSocks(shadowSocksConfig, tunnel); err != nil {
+		log.Errorln("Start ShadowSocks server error: %s", err.Error())
+	}
+}
+
+func reCreateShadowSocks(shadowSocksConfig string, tunnel C.Tunnel) error {
 	ssMux.Lock()
 	defer ssMux.Unlock()
 
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("Start ShadowSocks server error: %s", err.Error())
-		}
-	}()
-
 	var ssConfig LC.ShadowsocksServer
-	if addr, cipher, password, err := embedSS.ParseSSURL(shadowSocksConfig); err == nil {
-		ssConfig = LC.ShadowsocksServer{
-			Enable:   len(shadowSocksConfig) > 0,
-			Listen:   addr,
-			Password: password,
-			Cipher:   cipher,
-			Udp:      true,
+	if shadowSocksConfig != "" {
+		parsed, err := parseLegacyShadowSocksConfig(shadowSocksConfig)
+		if err != nil {
+			return err
 		}
+		ssConfig = parsed
 	}
-
-	shouldIgnore := false
 
 	if shadowSocksListener != nil {
-		if shadowSocksListener.Config() != ssConfig.String() {
-			shadowSocksListener.Close()
-			shadowSocksListener = nil
-		} else {
-			shouldIgnore = true
+		if shadowSocksListener.Config() == ssConfig.String() {
+			return nil
 		}
-	}
-
-	if shouldIgnore {
-		return
 	}
 
 	if !ssConfig.Enable {
-		return
+		if shadowSocksListener == nil {
+			return nil
+		}
+		err := shadowSocksListener.Close()
+		shadowSocksListener = nil
+		return err
 	}
 
-	listener, err := sing_shadowsocks.New(ssConfig, tunnel)
-	if err != nil {
-		return
+	oldListener := shadowSocksListener
+	if err := replaceListener(
+		oldListener,
+		oldListener != nil,
+		func() (C.MultiAddrListener, error) { return sing_shadowsocks.New(ssConfig, tunnel) },
+		func() { shadowSocksListener = nil },
+		func(listener C.MultiAddrListener) { shadowSocksListener = listener },
+	); err != nil {
+		return err
 	}
-
-	shadowSocksListener = listener
 
 	for _, addr := range shadowSocksListener.AddrList() {
 		log.Infoln("ShadowSocks proxy listening at: %s", addr.String())
 	}
-	return
+	return nil
 }
 
 func ReCreateVmess(vmessConfig string, tunnel C.Tunnel) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	if err := reCreateVmess(vmessConfig, tunnel); err != nil {
+		log.Errorln("Start Vmess server error: %s", err.Error())
+	}
+}
+
+func reCreateVmess(vmessConfig string, tunnel C.Tunnel) error {
 	vmessMux.Lock()
 	defer vmessMux.Unlock()
 
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("Start Vmess server error: %s", err.Error())
-		}
-	}()
-
 	var vsConfig LC.VmessServer
-	if addr, username, password, err := sing_vmess.ParseVmessURL(vmessConfig); err == nil {
-		vsConfig = LC.VmessServer{
-			Enable: len(vmessConfig) > 0,
-			Listen: addr,
-			Users:  []LC.VmessUser{{Username: username, UUID: password, AlterID: 1}},
+	if vmessConfig != "" {
+		parsed, err := parseLegacyVmessConfig(vmessConfig)
+		if err != nil {
+			return err
 		}
+		vsConfig = parsed
 	}
-
-	shouldIgnore := false
 
 	if vmessListener != nil {
-		if vmessListener.Config() != vsConfig.String() {
-			vmessListener.Close()
-			vmessListener = nil
-		} else {
-			shouldIgnore = true
+		if vmessListener.Config() == vsConfig.String() {
+			return nil
 		}
-	}
-
-	if shouldIgnore {
-		return
 	}
 
 	if !vsConfig.Enable {
-		return
+		if vmessListener == nil {
+			return nil
+		}
+		err := vmessListener.Close()
+		vmessListener = nil
+		return err
 	}
 
-	listener, err := sing_vmess.New(vsConfig, tunnel)
-	if err != nil {
-		return
+	oldListener := vmessListener
+	if err := replaceListener(
+		oldListener,
+		oldListener != nil,
+		func() (*sing_vmess.Listener, error) { return sing_vmess.New(vsConfig, tunnel) },
+		func() { vmessListener = nil },
+		func(listener *sing_vmess.Listener) { vmessListener = listener },
+	); err != nil {
+		return err
 	}
-
-	vmessListener = listener
 
 	for _, addr := range vmessListener.AddrList() {
 		log.Infoln("Vmess proxy listening at: %s", addr.String())
 	}
-	return
+	return nil
 }
 
 func ReCreateTuic(config LC.TuicServer, tunnel C.Tunnel) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	if err := reCreateTuic(config, tunnel); err != nil {
+		log.Errorln("Start Tuic server error: %s", err.Error())
+	}
+}
+
+func reCreateTuic(config LC.TuicServer, tunnel C.Tunnel) error {
 	tuicMux.Lock()
 	defer func() {
 		LastTuicConf = config
 		tuicMux.Unlock()
 	}()
-	shouldIgnore := false
-
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("Start Tuic server error: %s", err.Error())
-		}
-	}()
 
 	if tuicListener != nil {
-		if tuicListener.Config().String() != config.String() {
-			tuicListener.Close()
-			tuicListener = nil
-		} else {
-			shouldIgnore = true
+		if tuicListener.Config().String() == config.String() {
+			return nil
 		}
-	}
-
-	if shouldIgnore {
-		return
 	}
 
 	if !config.Enable {
-		return
+		if tuicListener == nil {
+			return nil
+		}
+		err := tuicListener.Close()
+		tuicListener = nil
+		return err
 	}
 
-	listener, err := tuic.New(config, tunnel)
-	if err != nil {
-		return
+	oldListener := tuicListener
+	if err := replaceListener(
+		oldListener,
+		oldListener != nil,
+		func() (*tuic.Listener, error) { return tuic.New(config, tunnel) },
+		func() { tuicListener = nil },
+		func(listener *tuic.Listener) { tuicListener = listener },
+	); err != nil {
+		return err
 	}
-
-	tuicListener = listener
 
 	for _, addr := range tuicListener.AddrList() {
 		log.Infoln("Tuic proxy listening at: %s", addr.String())
 	}
-	return
+	return nil
 }
 
 func ReCreateTProxy(port int, tunnel C.Tunnel) error {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	return reCreateTProxy(port, tunnel)
+}
+
+func reCreateTProxy(port int, tunnel C.Tunnel) error {
 	tproxyMux.Lock()
 	defer tproxyMux.Unlock()
 
@@ -414,36 +511,62 @@ func ReCreateTProxy(port int, tunnel C.Tunnel) error {
 		tproxyListener.RawAddress() == addr && tproxyUDPListener.RawAddress() == addr {
 		return nil
 	}
-	if tproxyListener != nil {
-		_ = tproxyListener.Close()
-		tproxyListener = nil
-	}
-	if tproxyUDPListener != nil {
-		_ = tproxyUDPListener.Close()
-		tproxyUDPListener = nil
-	}
 	if portIsZero(addr) {
-		return nil
+		var err error
+		if tproxyListener != nil {
+			err = errors.Join(err, tproxyListener.Close())
+			tproxyListener = nil
+		}
+		if tproxyUDPListener != nil {
+			err = errors.Join(err, tproxyUDPListener.Close())
+			tproxyUDPListener = nil
+		}
+		return err
 	}
 
-	tcpListener, err := tproxy.New(addr, tunnel)
-	if err != nil {
-		log.Errorln("Start TProxy server error: %s", err.Error())
+	oldTCP := tproxyListener
+	oldUDP := tproxyUDPListener
+	create := func() (*tproxy.Listener, *tproxy.UDPListener, error) {
+		tcpListener, err := tproxy.New(addr, tunnel)
+		if err != nil {
+			return nil, nil, err
+		}
+		udpListener, err := tproxy.NewUDP(addr, tunnel)
+		if err != nil {
+			_ = tcpListener.Close()
+			return nil, nil, err
+		}
+		return tcpListener, udpListener, nil
+	}
+	if err := replaceListenerPair(
+		oldTCP,
+		oldTCP != nil,
+		oldUDP,
+		oldUDP != nil,
+		create,
+		func() {
+			tproxyListener = nil
+			tproxyUDPListener = nil
+		},
+		func(tcpListener *tproxy.Listener, udpListener *tproxy.UDPListener) {
+			tproxyListener = tcpListener
+			tproxyUDPListener = udpListener
+		},
+	); err != nil {
 		return err
 	}
-	udpListener, err := tproxy.NewUDP(addr, tunnel)
-	if err != nil {
-		_ = tcpListener.Close()
-		log.Errorln("Start TProxy UDP server error: %s", err.Error())
-		return err
-	}
-	tproxyListener = tcpListener
-	tproxyUDPListener = udpListener
 	log.Infoln("TProxy server listening at: %s", tproxyListener.Address())
 	return nil
 }
 
 func ReCreateMixed(port int, tunnel C.Tunnel) error {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	return reCreateMixed(port, tunnel)
+}
+
+func reCreateMixed(port int, tunnel C.Tunnel) error {
 	mixedMux.Lock()
 	defer mixedMux.Unlock()
 
@@ -452,36 +575,64 @@ func ReCreateMixed(port int, tunnel C.Tunnel) error {
 		mixedListener.RawAddress() == addr && mixedUDPLister.RawAddress() == addr {
 		return nil
 	}
-	if mixedListener != nil {
-		_ = mixedListener.Close()
-		mixedListener = nil
-	}
-	if mixedUDPLister != nil {
-		_ = mixedUDPLister.Close()
-		mixedUDPLister = nil
-	}
 	if portIsZero(addr) {
-		return nil
+		var err error
+		if mixedListener != nil {
+			err = errors.Join(err, mixedListener.Close())
+			mixedListener = nil
+		}
+		if mixedUDPLister != nil {
+			err = errors.Join(err, mixedUDPLister.Close())
+			mixedUDPLister = nil
+		}
+		return err
 	}
 
-	tcpListener, err := mixed.New(addr, tunnel)
-	if err != nil {
-		log.Errorln("Start Mixed(http+socks) server error: %s", err.Error())
+	oldTCP := mixedListener
+	oldUDP := mixedUDPLister
+	create := func() (*mixed.Listener, *socks.UDPListener, error) {
+		tcpListener, err := mixed.New(addr, tunnel)
+		if err != nil {
+			return nil, nil, err
+		}
+		udpListener, err := socks.NewUDP(addr, tunnel)
+		if err != nil {
+			_ = tcpListener.Close()
+			return nil, nil, err
+		}
+		return tcpListener, udpListener, nil
+	}
+	if err := replaceListenerPair(
+		oldTCP,
+		oldTCP != nil,
+		oldUDP,
+		oldUDP != nil,
+		create,
+		func() {
+			mixedListener = nil
+			mixedUDPLister = nil
+		},
+		func(tcpListener *mixed.Listener, udpListener *socks.UDPListener) {
+			mixedListener = tcpListener
+			mixedUDPLister = udpListener
+		},
+	); err != nil {
 		return err
 	}
-	udpListener, err := socks.NewUDP(addr, tunnel)
-	if err != nil {
-		_ = tcpListener.Close()
-		log.Errorln("Start Mixed UDP server error: %s", err.Error())
-		return err
-	}
-	mixedListener = tcpListener
-	mixedUDPLister = udpListener
 	log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())
 	return nil
 }
 
 func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	if err := reCreateTun(tunConf, tunnel); err != nil {
+		log.Errorln("Start TUN listening error: %s", err.Error())
+	}
+}
+
+func reCreateTun(tunConf LC.Tun, tunnel C.Tunnel) error {
 	tunConf.Sort()
 
 	tunMux.Lock()
@@ -490,35 +641,40 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		tunMux.Unlock()
 	}()
 
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("Start TUN listening error: %s", err.Error())
-			tunConf.Enable = false
-		}
-	}()
-
 	if tunLister != nil && tunConf.Equal(LastTunConf) {
 		tunLister.OnReload()
-		return
+		return nil
 	}
-
-	closeTunListener()
 
 	if !tunConf.Enable {
-		return
+		if tunLister == nil {
+			return nil
+		}
+		err := tunLister.Close()
+		tunLister = nil
+		return err
 	}
 
-	lister, err := sing_tun.New(tunConf, tunnel)
-	if err != nil {
-		return
+	oldListener := tunLister
+	if err := replaceListener(
+		oldListener,
+		oldListener != nil,
+		func() (*sing_tun.Listener, error) { return sing_tun.New(tunConf, tunnel) },
+		func() { tunLister = nil },
+		func(listener *sing_tun.Listener) { tunLister = listener },
+	); err != nil {
+		tunConf.Enable = false
+		return err
 	}
-	tunLister = lister
 
 	log.Infoln("[TUN] Tun adapter listening at: %s", tunLister.Address())
+	return nil
 }
 
 func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
 	tunnelMux.Lock()
 	defer tunnelMux.Unlock()
 
@@ -608,6 +764,9 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 }
 
 func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C.Tunnel, dropOld bool) {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
 	inboundMux.Lock()
 	defer inboundMux.Unlock()
 
@@ -639,6 +798,12 @@ func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 
 // GetPorts return the ports of proxy servers
 func GetPorts() *Ports {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	return getPorts()
+}
+
+func getPorts() *Ports {
 	ports := &Ports{}
 
 	httpMux.Lock()

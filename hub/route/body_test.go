@@ -52,7 +52,7 @@ func TestPatchConfigsRejectsNonObjectJSON(t *testing.T) {
 				strings.NewReader(body),
 			)
 			response := httptest.NewRecorder()
-			patchConfigs(response, request)
+			patchConfigs(nil)(response, request)
 			if response.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
 			}

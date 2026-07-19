@@ -80,6 +80,17 @@ type databaseManager struct {
 	syncParentDirectory func(string) error
 }
 
+// CountryReader is an isolated country database reader. Unlike IPInstance,
+// it never observes replacements published to the process-wide database.
+type CountryReader struct {
+	manager *databaseManager
+}
+
+// ASNDatabaseReader is an isolated ASN database reader.
+type ASNDatabaseReader struct {
+	manager *databaseManager
+}
+
 func newDatabaseManager(kind databaseKind, path func() string) *databaseManager {
 	maxSize := MaxCountryDatabaseSize
 	if kind == asnDatabase {
@@ -224,6 +235,19 @@ func (m *databaseManager) withReader(lookup func(managedReader) error) error {
 		return errDatabaseUnavailable
 	}
 	return lookup(m.reader)
+}
+
+func (m *databaseManager) close() error {
+	m.updateMu.Lock()
+	defer m.updateMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	reader := m.reader
+	m.markUnavailableLocked()
+	if reader == nil {
+		return nil
+	}
+	return reader.Close()
 }
 
 func (m *databaseManager) loadFromBytes(data []byte) error {
@@ -565,6 +589,64 @@ func IPInstance() IPReader {
 
 func ASNInstance() ASNReader {
 	return ASNReader{manager: asnDatabaseManager}
+}
+
+func openIsolatedDatabase(kind databaseKind, path string) (*databaseManager, error) {
+	manager := newDatabaseManager(kind, func() string { return path })
+	if err := manager.ensureLoaded(); err != nil {
+		return nil, err
+	}
+	return manager, nil
+}
+
+// OpenCountryReader opens a stable reader for a specific database path.
+func OpenCountryReader(path string) (*CountryReader, error) {
+	manager, err := openIsolatedDatabase(countryDatabase, path)
+	if err != nil {
+		return nil, err
+	}
+	return &CountryReader{manager: manager}, nil
+}
+
+func (r *CountryReader) LookupCode(ipAddress net.IP) []string {
+	if r == nil || r.manager == nil {
+		return nil
+	}
+	return IPReader{manager: r.manager}.LookupCode(ipAddress)
+}
+
+func (r *CountryReader) Close() error {
+	if r == nil || r.manager == nil {
+		return nil
+	}
+	err := r.manager.close()
+	r.manager = nil
+	return err
+}
+
+// OpenASNReader opens a stable reader for a specific ASN database path.
+func OpenASNReader(path string) (*ASNDatabaseReader, error) {
+	manager, err := openIsolatedDatabase(asnDatabase, path)
+	if err != nil {
+		return nil, err
+	}
+	return &ASNDatabaseReader{manager: manager}, nil
+}
+
+func (r *ASNDatabaseReader) LookupASN(ipAddress net.IP) (string, string) {
+	if r == nil || r.manager == nil {
+		return "", ""
+	}
+	return ASNReader{manager: r.manager}.LookupASN(ipAddress)
+}
+
+func (r *ASNDatabaseReader) Close() error {
+	if r == nil || r.manager == nil {
+		return nil
+	}
+	err := r.manager.close()
+	r.manager = nil
+	return err
 }
 
 func ReloadIP() error {

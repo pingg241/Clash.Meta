@@ -179,13 +179,9 @@ func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) e
 	return nil
 }
 
-func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort) {
-	defer func() {
-		sender.Close()
-		_ = pc.Close()
-		closeAllLocalCoon(key)
-		natTable.Delete(key)
-	}()
+func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, flow *udpFlow, oAddrPort netip.AddrPort) {
+	defer flow.close()
+	sender := flow.sender
 
 	for {
 		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
@@ -219,16 +215,6 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 			return
 		}
 	}
-}
-
-func closeAllLocalCoon(lAddr string) {
-	natTable.RangeForLocalConn(lAddr, func(key string, value *net.UDPConn) bool {
-		conn := value
-
-		conn.Close()
-		log.Debugln("Closing TProxy local conn... lAddr=%s rAddr=%s", lAddr, key)
-		return true
-	})
 }
 
 func handleSocket(inbound, outbound net.Conn) {

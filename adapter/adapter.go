@@ -2,11 +2,14 @@ package adapter
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"strings"
+	stdatomic "sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -29,13 +32,30 @@ const (
 type internalProxyState struct {
 	alive   atomic.Bool
 	history *queue.Queue[C.DelayHistory]
+	epoch   stdatomic.Uint64
 }
 
 type Proxy struct {
 	C.ProxyAdapter
-	alive   atomic.Bool
-	history *queue.Queue[C.DelayHistory]
-	extra   xsync.Map[string, *internalProxyState]
+	alive     atomic.Bool
+	history   *queue.Queue[C.DelayHistory]
+	extra     xsync.Map[string, *internalProxyState]
+	testEpoch stdatomic.Uint64
+	certPool  *x509.CertPool
+}
+
+type urlTestAttempt struct {
+	state     *internalProxyState
+	testEpoch uint64
+	urlEpoch  uint64
+}
+
+type UnexpectedStatusError struct {
+	StatusCode int
+}
+
+func (e *UnexpectedStatusError) Error() string {
+	return fmt.Sprintf("unexpected HTTP status: %d", e.StatusCode)
 }
 
 // Adapter implements C.Proxy
@@ -165,42 +185,15 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
 	var satisfied bool
+	attempt := p.beginURLTest(url)
 
 	defer func() {
-		if UrlTestHook != nil {
-			UrlTestHook(url, p.Name(), t)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = context.DeadlineExceeded
+			satisfied = false
+			t = 0
 		}
-
-		alive := err == nil
-		record := C.DelayHistory{Time: time.Now()}
-		if alive {
-			record.Delay = t
-		}
-
-		p.alive.Store(alive)
-		p.history.Put(record)
-		if p.history.Len() > defaultHistoriesNum {
-			p.history.Pop()
-		}
-
-		state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
-			return &internalProxyState{
-				history: queue.New[C.DelayHistory](defaultHistoriesNum),
-				alive:   atomic.NewBool(true),
-			}
-		})
-
-		if !satisfied {
-			record.Delay = 0
-			alive = false
-		}
-
-		state.alive.Store(alive)
-		state.history.Put(record)
-		if state.history.Len() > defaultHistoriesNum {
-			state.history.Pop()
-		}
-
+		p.completeURLTest(ctx, attempt, url, t, err, satisfied)
 	}()
 
 	unifiedDelay := UnifiedDelay.Load()
@@ -225,7 +218,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	}
 	req = req.WithContext(ctx)
 
-	tlsConfig, err := ca.GetTLSConfig(ca.Option{})
+	tlsConfig, err := ca.GetTLSConfig(ca.Option{CertPool: p.certPool})
 	if err != nil {
 		return
 	}
@@ -271,23 +264,92 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			start = second
 		} else {
 			if strings.HasPrefix(url, "http://") {
-				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)
+				log.Errorln("%s failed to get the second response from the test endpoint (%T)", p.Name(), ignoredErr)
 				log.Warnln("It is recommended to use HTTPS for provider.health-check.url and group.url to ensure better reliability. Due to some proxy providers hijacking test addresses and not being compatible with repeated HEAD requests, using HTTP may result in failed tests.")
 			}
 		}
 	}
 
-	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
 	t = uint16(time.Since(start) / time.Millisecond)
+	err = checkExpectedStatus(resp.StatusCode, expectedStatus)
+	satisfied = err == nil
 	return
 }
 
-func NewProxy(adapter C.ProxyAdapter) *Proxy {
-	return &Proxy{
+func checkExpectedStatus(statusCode int, expectedStatus utils.IntRanges[uint16]) error {
+	if expectedStatus == nil || expectedStatus.Check(uint16(statusCode)) {
+		return nil
+	}
+	return &UnexpectedStatusError{StatusCode: statusCode}
+}
+
+func (p *Proxy) beginURLTest(url string) urlTestAttempt {
+	state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
+		return &internalProxyState{
+			history: queue.New[C.DelayHistory](defaultHistoriesNum),
+			alive:   atomic.NewBool(true),
+		}
+	})
+	return urlTestAttempt{
+		state:     state,
+		testEpoch: p.testEpoch.Add(1),
+		urlEpoch:  state.epoch.Add(1),
+	}
+}
+
+func (p *Proxy) finishURLTest(ctx context.Context, attempt urlTestAttempt, delay uint16, err error, satisfied bool) bool {
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	alive := err == nil && satisfied
+	record := C.DelayHistory{Time: time.Now()}
+	if alive {
+		record.Delay = delay
+	}
+
+	if p.testEpoch.Load() == attempt.testEpoch {
+		p.alive.Store(alive)
+		p.history.Put(record)
+		if p.history.Len() > defaultHistoriesNum {
+			p.history.Pop()
+		}
+	}
+
+	if !satisfied {
+		record.Delay = 0
+		alive = false
+	}
+	if attempt.state.epoch.Load() == attempt.urlEpoch {
+		attempt.state.alive.Store(alive)
+		attempt.state.history.Put(record)
+		if attempt.state.history.Len() > defaultHistoriesNum {
+			attempt.state.history.Pop()
+		}
+		return true
+	}
+	return false
+}
+
+func (p *Proxy) completeURLTest(ctx context.Context, attempt urlTestAttempt, url string, delay uint16, err error, satisfied bool) {
+	if !p.finishURLTest(ctx, attempt, delay, err, satisfied) || UrlTestHook == nil {
+		return
+	}
+	if err != nil || !satisfied {
+		delay = 0
+	}
+	UrlTestHook(url, p.Name(), delay)
+}
+
+func NewProxy(adapter C.ProxyAdapter, certPools ...*x509.CertPool) *Proxy {
+	proxy := &Proxy{
 		ProxyAdapter: adapter,
 		history:      queue.New[C.DelayHistory](defaultHistoriesNum),
 		alive:        atomic.NewBool(true),
 	}
+	if len(certPools) > 0 {
+		proxy.certPool = certPools[0]
+	}
+	return proxy
 }
 
 func urlToMetadata(rawURL string) (addr C.Metadata, err error) {

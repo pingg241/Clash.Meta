@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -35,7 +36,25 @@ type Listener struct {
 	padding   atomic.Pointer[padding.PaddingFactory]
 }
 
-func New(config LC.AnyTLSServer, tunnel C.Tunnel, additions ...inbound.Addition) (sl *Listener, err error) {
+func New(config LC.AnyTLSServer, tunnel C.Tunnel, additions ...inbound.Addition) (result *Listener, err error) {
+	var sl *Listener
+	committed := false
+	defer func() {
+		if committed || sl == nil {
+			return
+		}
+		var closeErr error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					closeErr = fmt.Errorf("close partial AnyTLS listener panic: %v", recovered)
+				}
+			}()
+			closeErr = sl.Close()
+		}()
+		err = errors.Join(err, closeErr)
+		result = nil
+	}()
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-ANYTLS"),
@@ -101,6 +120,9 @@ func New(config LC.AnyTLSServer, tunnel C.Tunnel, additions ...inbound.Addition)
 	if err != nil {
 		return nil, err
 	}
+	if tlsConfig.GetCertificate == nil && !config.AllowInsecure {
+		return nil, errors.New("disallow using AnyTLS without certificates/allow-insecure config")
+	}
 
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
@@ -112,8 +134,6 @@ func New(config LC.AnyTLSServer, tunnel C.Tunnel, additions ...inbound.Addition)
 		}
 		if tlsConfig.GetCertificate != nil {
 			l = tls.NewListener(l, tlsConfig)
-		} else if !config.AllowInsecure {
-			return nil, errors.New("disallow using AnyTLS without certificates/allow-insecure config")
 		}
 		sl.listeners = append(sl.listeners, l)
 
@@ -131,13 +151,19 @@ func New(config LC.AnyTLSServer, tunnel C.Tunnel, additions ...inbound.Addition)
 		}()
 	}
 
+	committed = true
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
+	if l == nil {
+		return nil
+	}
 	l.closed = true
 	var retErr error
-	for _, lis := range l.listeners {
+	listeners := l.listeners
+	l.listeners = nil
+	for _, lis := range listeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err

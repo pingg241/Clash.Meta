@@ -91,6 +91,7 @@ func NewGostRelay(option GostRelayOption) (*GostRelay, error) {
 	}
 
 	relay.dialer = gost.NewRelayDialer(option.NewDialer(relay.DialOptions()), &gost.RelayOption{
+		CertPool:          option.CertPool,
 		Server:            option.Server,
 		Port:              option.Port,
 		Forward:           option.Forward,

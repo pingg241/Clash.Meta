@@ -1,6 +1,7 @@
 package constant
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -209,6 +210,9 @@ type Metadata struct {
 
 	RawSrcAddr net.Addr `json:"-"`
 	RawDstAddr net.Addr `json:"-"`
+	// InboundContext carries process-local state for INNER connections. It is
+	// never serialized and must not be populated by external listeners.
+	InboundContext context.Context `json:"-"`
 	// Only domain rule
 	SniffHost string `json:"sniffHost"`
 }

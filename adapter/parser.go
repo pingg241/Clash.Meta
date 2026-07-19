@@ -1,6 +1,8 @@
 package adapter
 
 import (
+	"context"
+	"crypto/x509"
 	"fmt"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
@@ -20,6 +22,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		DialerForAPI: opt.DialerForAPI,
 		TunnelForAPI: opt.TunnelForAPI,
 		ProviderName: opt.ProviderName,
+		CertPool:     opt.CertPool,
 	}
 
 	var (
@@ -218,13 +221,15 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 	}
 
 	proxy = outbound.NewAutoCloseProxyAdapter(proxy)
-	return NewProxy(proxy), nil
+	return NewProxy(proxy, opt.CertPool), nil
 }
 
 type proxyOption struct {
-	DialerForAPI C.Dialer
-	TunnelForAPI C.Tunnel
-	ProviderName string
+	DialerForAPI   C.Dialer
+	TunnelForAPI   C.Tunnel
+	ProviderName   string
+	CertPool       *x509.CertPool
+	RequestContext context.Context
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -253,4 +258,20 @@ func WithProviderName(name string) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.ProviderName = name
 	}
+}
+
+func WithCertPool(pool *x509.CertPool) ProxyOption {
+	return func(opt *proxyOption) {
+		opt.CertPool = pool
+	}
+}
+
+func WithRequestContext(ctx context.Context) ProxyOption {
+	return func(opt *proxyOption) {
+		opt.RequestContext = ctx
+	}
+}
+
+func RequestContextFromOptions(options ...ProxyOption) context.Context {
+	return applyProxyOptions(options...).RequestContext
 }

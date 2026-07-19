@@ -2,6 +2,7 @@ package vmess
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"net"
 
@@ -13,6 +14,7 @@ import (
 )
 
 type TLSConfig struct {
+	CertPool          *x509.CertPool
 	Host              string
 	SkipCertVerify    bool
 	FingerPrint       string
@@ -26,6 +28,7 @@ type TLSConfig struct {
 
 func (cfg *TLSConfig) ToStdConfig() (*tls.Config, error) {
 	return ca.GetTLSConfig(ca.Option{
+		CertPool: cfg.CertPool,
 		TLSConfig: &tls.Config{
 			ServerName:         cfg.Host,
 			InsecureSkipVerify: cfg.SkipCertVerify,

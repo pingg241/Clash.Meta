@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -232,7 +233,11 @@ func (u *URLTest) Proxies() []C.Proxy {
 }
 
 func (u *URLTest) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
-	return u.GroupBase.URLTest(ctx, u.testUrl, expectedStatus)
+	url = strings.TrimSpace(url)
+	if url == "" {
+		url = u.testUrl
+	}
+	return u.GroupBase.URLTest(ctx, url, expectedStatus)
 }
 
 func parseURLTestOption(config map[string]any) []urlTestOption {
@@ -255,8 +260,8 @@ func NewURLTest(option *GroupCommonOption, emptyFallback C.Proxy, providers []P.
 			Type:           C.URLTest,
 			Hidden:         option.Hidden,
 			Icon:           option.Icon,
-			Filter:         option.Filter,
-			ExcludeFilter:  option.ExcludeFilter,
+			FilterRegs:     option.filterRegs,
+			ExcludeFilters: option.excludeFilterRegs,
 			ExcludeType:    option.ExcludeType,
 			TestTimeout:    option.TestTimeout,
 			MaxFailedTimes: option.MaxFailedTimes,

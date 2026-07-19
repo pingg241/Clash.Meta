@@ -40,9 +40,25 @@ type Listener struct {
 	services     []*hysteria2.Service[string]
 }
 
-func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Addition) (result *Listener, err error) {
 	var sl *Listener
-	var err error
+	committed := false
+	defer func() {
+		if committed || sl == nil {
+			return
+		}
+		var closeErr error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					closeErr = fmt.Errorf("close partial Hysteria2 listener panic: %v", recovered)
+				}
+			}()
+			closeErr = sl.Close()
+		}()
+		err = errors.Join(err, closeErr)
+		result = nil
+	}()
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-HYSTERIA2"),
@@ -191,7 +207,7 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 				return resolver.LookupIPWithResolverFamily(
 					ctx,
 					host,
-					resolver.ProxyServerHostResolver(),
+					resolver.ProxyServerHostResolverFromContext(ctx),
 					ipv4,
 					ipv6,
 				)
@@ -268,19 +284,27 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 		}()
 	}
 
+	committed = true
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
+	if l == nil {
+		return nil
+	}
 	l.closed = true
 	var retErr error
-	for _, service := range l.services {
+	services := l.services
+	udpListeners := l.udpListeners
+	l.services = nil
+	l.udpListeners = nil
+	for _, service := range services {
 		err := service.Close()
 		if err != nil {
 			retErr = err
 		}
 	}
-	for _, lis := range l.udpListeners {
+	for _, lis := range udpListeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err

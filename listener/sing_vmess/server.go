@@ -3,6 +3,7 @@ package sing_vmess
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -35,15 +36,31 @@ type Listener struct {
 
 var _listener *Listener
 
-func New(config LC.VmessServer, tunnel C.Tunnel, additions ...inbound.Addition) (sl *Listener, err error) {
-	if len(additions) == 0 {
+func New(config LC.VmessServer, tunnel C.Tunnel, additions ...inbound.Addition) (result *Listener, err error) {
+	var sl *Listener
+	committed := false
+	defer func() {
+		if committed || sl == nil {
+			return
+		}
+		var closeErr error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					closeErr = fmt.Errorf("close partial VMess listener panic: %v", recovered)
+				}
+			}()
+			closeErr = sl.Close()
+		}()
+		err = errors.Join(err, closeErr)
+		result = nil
+	}()
+	defaultListener := len(additions) == 0
+	if defaultListener {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-VMESS"),
 			inbound.WithSpecialRules(""),
 		}
-		defer func() {
-			_listener = sl
-		}()
 	}
 	h, err := sing.NewListenerHandler(sing.ListenerConfig{
 		Tunnel:    tunnel,
@@ -193,21 +210,33 @@ func New(config LC.VmessServer, tunnel C.Tunnel, additions ...inbound.Addition) 
 		}()
 	}
 
+	if defaultListener {
+		_listener = sl
+	}
+	committed = true
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
+	if l == nil {
+		return nil
+	}
 	l.closed = true
 	var retErr error
-	for _, lis := range l.listeners {
+	listeners := l.listeners
+	l.listeners = nil
+	for _, lis := range listeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err
 		}
 	}
-	err := l.service.Close()
-	if err != nil {
-		retErr = err
+	if l.service != nil {
+		err := l.service.Close()
+		if err != nil {
+			retErr = err
+		}
+		l.service = nil
 	}
 	return retErr
 }

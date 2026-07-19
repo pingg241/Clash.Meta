@@ -1,6 +1,25 @@
 package listener
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
+
+type runtimeListenerCloser interface {
+	Close() error
+}
+
+func closeRuntimeListener(closer runtimeListenerCloser) (err error) {
+	if closer == nil {
+		return nil
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = errors.Join(err, fmt.Errorf("listener close panic: %v", recovered))
+		}
+	}()
+	return closer.Close()
+}
 
 type RuntimeState struct {
 	Ports          Ports
@@ -14,7 +33,9 @@ type RuntimeState struct {
 }
 
 func GetRuntimeState() RuntimeState {
-	ports := GetPorts()
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	ports := getPorts()
 	inboundMux.Lock()
 	inboundCount := len(inboundListeners)
 	inboundMux.Unlock()
@@ -49,11 +70,18 @@ func GetRuntimeState() RuntimeState {
 // StopListener closes every runtime listener while preserving the last
 // configuration so the same runtime can be started again.
 func StopListener() error {
+	legacyMux.Lock()
+	defer legacyMux.Unlock()
+	invalidateRuntimeListenerTransactionLocked()
+	return stopListener()
+}
+
+func stopListener() error {
 	var errs []error
 
 	inboundMux.Lock()
 	for name, inboundListener := range inboundListeners {
-		if err := inboundListener.Close(); err != nil {
+		if err := closeRuntimeListener(inboundListener); err != nil {
 			errs = append(errs, err)
 		}
 		delete(inboundListeners, name)
@@ -62,13 +90,13 @@ func StopListener() error {
 
 	tunnelMux.Lock()
 	for key, tunnelListener := range tunnelTCPListeners {
-		if err := tunnelListener.Close(); err != nil {
+		if err := closeRuntimeListener(tunnelListener); err != nil {
 			errs = append(errs, err)
 		}
 		delete(tunnelTCPListeners, key)
 	}
 	for key, tunnelListener := range tunnelUDPListeners {
-		if err := tunnelListener.Close(); err != nil {
+		if err := closeRuntimeListener(tunnelListener); err != nil {
 			errs = append(errs, err)
 		}
 		delete(tunnelUDPListeners, key)
@@ -77,79 +105,79 @@ func StopListener() error {
 
 	socksMux.Lock()
 	if socksListener != nil {
-		errs = appendCloseError(errs, socksListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(socksListener))
 		socksListener = nil
 	}
 	if socksUDPListener != nil {
-		errs = appendCloseError(errs, socksUDPListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(socksUDPListener))
 		socksUDPListener = nil
 	}
 	socksMux.Unlock()
 
 	httpMux.Lock()
 	if httpListener != nil {
-		errs = appendCloseError(errs, httpListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(httpListener))
 		httpListener = nil
 	}
 	httpMux.Unlock()
 
 	redirMux.Lock()
 	if redirListener != nil {
-		errs = appendCloseError(errs, redirListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(redirListener))
 		redirListener = nil
 	}
 	if redirUDPListener != nil {
-		errs = appendCloseError(errs, redirUDPListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(redirUDPListener))
 		redirUDPListener = nil
 	}
 	redirMux.Unlock()
 
 	tproxyMux.Lock()
 	if tproxyListener != nil {
-		errs = appendCloseError(errs, tproxyListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(tproxyListener))
 		tproxyListener = nil
 	}
 	if tproxyUDPListener != nil {
-		errs = appendCloseError(errs, tproxyUDPListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(tproxyUDPListener))
 		tproxyUDPListener = nil
 	}
 	tproxyMux.Unlock()
 
 	mixedMux.Lock()
 	if mixedListener != nil {
-		errs = appendCloseError(errs, mixedListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(mixedListener))
 		mixedListener = nil
 	}
 	if mixedUDPLister != nil {
-		errs = appendCloseError(errs, mixedUDPLister.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(mixedUDPLister))
 		mixedUDPLister = nil
 	}
 	mixedMux.Unlock()
 
 	tunMux.Lock()
 	if tunLister != nil {
-		errs = appendCloseError(errs, tunLister.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(tunLister))
 		tunLister = nil
 	}
 	tunMux.Unlock()
 
 	ssMux.Lock()
 	if shadowSocksListener != nil {
-		errs = appendCloseError(errs, shadowSocksListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(shadowSocksListener))
 		shadowSocksListener = nil
 	}
 	ssMux.Unlock()
 
 	vmessMux.Lock()
 	if vmessListener != nil {
-		errs = appendCloseError(errs, vmessListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(vmessListener))
 		vmessListener = nil
 	}
 	vmessMux.Unlock()
 
 	tuicMux.Lock()
 	if tuicListener != nil {
-		errs = appendCloseError(errs, tuicListener.Close())
+		errs = appendCloseError(errs, closeRuntimeListener(tuicListener))
 		tuicListener = nil
 	}
 	tuicMux.Unlock()

@@ -2,6 +2,7 @@ package hysteria2_realm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -36,7 +37,25 @@ const (
 
 func DefaultALPN() []string { return []string{"h2", "http/1.1"} }
 
-func New(config LC.Hysteria2RealmServer, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+func New(config LC.Hysteria2RealmServer, tunnel C.Tunnel, additions ...inbound.Addition) (result *Listener, err error) {
+	var sl *Listener
+	committed := false
+	defer func() {
+		if committed || sl == nil {
+			return
+		}
+		var closeErr error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					closeErr = fmt.Errorf("close partial Hysteria2 realm listener panic: %v", recovered)
+				}
+			}()
+			closeErr = sl.Close()
+		}()
+		err = errors.Join(err, closeErr)
+		result = nil
+	}()
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-HYSTERIA2-REALM"),
@@ -87,7 +106,7 @@ func New(config LC.Hysteria2RealmServer, tunnel C.Tunnel, additions ...inbound.A
 		tlsConfig.ClientCAs = pool
 	}
 
-	sl := &Listener{config: config, server: s}
+	sl = &Listener{config: config, server: s}
 
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
@@ -113,13 +132,19 @@ func New(config LC.Hysteria2RealmServer, tunnel C.Tunnel, additions ...inbound.A
 	sl.cancel = cancel
 	go s.reaper(ctx)
 
+	committed = true
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
+	if l == nil {
+		return nil
+	}
 	l.closed = true
 	var retErr error
-	for _, lis := range l.listeners {
+	listeners := l.listeners
+	l.listeners = nil
+	for _, lis := range listeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err
@@ -127,6 +152,7 @@ func (l *Listener) Close() error {
 	}
 	if l.cancel != nil {
 		l.cancel()
+		l.cancel = nil
 	}
 	return retErr
 }

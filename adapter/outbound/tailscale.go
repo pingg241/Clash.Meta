@@ -125,6 +125,10 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		addr = "tailscale"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	certPool := option.CertPool
+	if certPool == nil {
+		certPool = ca.GetCertPool()
+	}
 	outbound := &Tailscale{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
@@ -160,10 +164,10 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 			log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", option.Name, network, address, err)
 			return pc, err
 		},
-		ExtraRootCAs: ca.GetCertPool(),
+		ExtraRootCAs: certPool,
 		LookupHook: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			log.Debugln("[Tailscale](%s) LookupHook: start lookup %s", option.Name, host)
-			ips, err := resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver())
+			ips, err := resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolverFromContext(ctx))
 			log.Debugln("[Tailscale](%s) LookupHook: finish lookup %s, ips: %v, err: %v", option.Name, host, ips, err)
 			return ips, err
 		},

@@ -10,11 +10,11 @@ var (
 func GetProxyNameList() []string {
 	proxyNameListMu.RLock()
 	defer proxyNameListMu.RUnlock()
-	return proxyNameList
+	return append([]string(nil), proxyNameList...)
 }
 
 func SetProxyNameList(list []string) {
 	proxyNameListMu.Lock()
 	defer proxyNameListMu.Unlock()
-	proxyNameList = list
+	proxyNameList = append(proxyNameList[:0], list...)
 }

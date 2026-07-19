@@ -2,6 +2,7 @@ package sing_shadowsocks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -53,17 +54,31 @@ func (s *shadowTLSService) NewConnection(ctx context.Context, conn net.Conn, met
 	return s.Service.NewConnection(ctx, conn, metadata)
 }
 
-func New(config LC.ShadowsocksServer, tunnel C.Tunnel, additions ...inbound.Addition) (C.MultiAddrListener, error) {
+func New(config LC.ShadowsocksServer, tunnel C.Tunnel, additions ...inbound.Addition) (result C.MultiAddrListener, err error) {
 	var sl *Listener
-	var err error
-	if len(additions) == 0 {
+	committed := false
+	defer func() {
+		if committed || sl == nil {
+			return
+		}
+		var closeErr error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					closeErr = fmt.Errorf("close partial Shadowsocks listener panic: %v", recovered)
+				}
+			}()
+			closeErr = sl.Close()
+		}()
+		err = errors.Join(err, closeErr)
+		result = nil
+	}()
+	defaultListener := len(additions) == 0
+	if defaultListener {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-SHADOWSOCKS"),
 			inbound.WithSpecialRules(""),
 		}
-		defer func() {
-			_listener = sl
-		}()
 	}
 
 	udpTimeout := int64(sing.UDPTimeout.Seconds())
@@ -89,8 +104,11 @@ func New(config LC.ShadowsocksServer, tunnel C.Tunnel, additions ...inbound.Addi
 	case common.Contains(shadowaead_2022.List, config.Cipher):
 		sl.service, err = shadowaead_2022.NewServiceWithPassword(config.Cipher, config.Password, udpTimeout, h, ntp.Now)
 	default:
-		err = fmt.Errorf("shadowsocks: unsupported method: %s", config.Cipher)
-		return embedSS.New(config, tunnel, additions...)
+		result, err = embedSS.New(config, tunnel, additions...)
+		if err == nil {
+			committed = true
+		}
+		return result, err
 	}
 	if err != nil {
 		return nil, err
@@ -244,19 +262,30 @@ func New(config LC.ShadowsocksServer, tunnel C.Tunnel, additions ...inbound.Addi
 		}()
 	}
 
+	if defaultListener {
+		_listener = sl
+	}
+	committed = true
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
+	if l == nil {
+		return nil
+	}
 	l.closed = true
 	var retErr error
-	for _, lis := range l.listeners {
+	listeners := l.listeners
+	udpListeners := l.udpListeners
+	l.listeners = nil
+	l.udpListeners = nil
+	for _, lis := range listeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err
 		}
 	}
-	for _, lis := range l.udpListeners {
+	for _, lis := range udpListeners {
 		err := lis.Close()
 		if err != nil {
 			retErr = err

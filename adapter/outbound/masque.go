@@ -233,8 +233,9 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 			nss[i].ProxyAdapter = outbound
 		}
 		outbound.resolver = dns.NewResolver(dns.Config{
-			Main: nss,
-			IPv6: has6,
+			Main:     nss,
+			IPv6:     has6,
+			CertPool: option.CertPool,
 		})
 	}
 
@@ -367,7 +368,7 @@ func (w *Masque) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Con
 		return nil, err
 	}
 	if !metadata.Resolved() || w.resolver != nil {
-		r := resolver.DefaultResolver
+		r := resolver.DefaultResolverFromContext(ctx)
 		if w.resolver != nil {
 			r = w.resolver
 		}
@@ -407,7 +408,7 @@ func (w *Masque) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 
 func (w *Masque) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
 	if (!metadata.Resolved() || w.resolver != nil) && metadata.Host != "" {
-		r := resolver.DefaultResolver
+		r := resolver.DefaultResolverFromContext(ctx)
 		if w.resolver != nil {
 			r = w.resolver
 		}

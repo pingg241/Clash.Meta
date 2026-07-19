@@ -1,19 +1,16 @@
 package route
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"path/filepath"
 
-	"github.com/metacubex/mihomo/adapter/inbound"
-	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/process"
-	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/updater"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
-	"github.com/metacubex/mihomo/listener"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
@@ -23,13 +20,23 @@ import (
 	"github.com/metacubex/http"
 )
 
-func configRouter() http.Handler {
+// ConfigApplyCallback takes ownership of cfg and applies it through the
+// process-wide configuration coordinator.
+type ConfigApplyCallback func(ctx context.Context, cfg *config.Config, force bool) error
+
+type ConfigPatchCallback func(ctx context.Context, patch func(*config.Config)) error
+
+func configRouter(applyConfig ConfigApplyCallback, patchCallbacks ...ConfigPatchCallback) http.Handler {
+	var patchConfig ConfigPatchCallback
+	if len(patchCallbacks) != 0 {
+		patchConfig = patchCallbacks[0]
+	}
 	r := chi.NewRouter()
 	r.Get("/", getConfigs)
 	if !embedMode { // disallow update/patch configs in embed mode
-		r.Put("/", updateConfigs)
+		r.Put("/", updateConfigs(applyConfig))
 		r.Post("/geo", updateGeoDatabases)
-		r.Patch("/", patchConfigs)
+		r.Patch("/", patchConfigs(patchConfig))
 	}
 	return r
 }
@@ -314,150 +321,154 @@ func pointerOrDefaultTuicServer(p *tuicServerSchema, def LC.TuicServer) LC.TuicS
 	return def
 }
 
-func patchConfigs(w http.ResponseWriter, r *http.Request) {
-	general := &configSchema{}
-	if err, tooLarge := decodeJSONObjectBody(r, general, maxConfigBody); err != nil {
-		if tooLarge {
-			render.Status(r, http.StatusRequestEntityTooLarge)
-			render.JSON(w, r, newError("payload exceeds 16MB limit"))
+func patchConfigs(patchConfig ConfigPatchCallback) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		general := &configSchema{}
+		if err, tooLarge := decodeJSONObjectBody(r, general, maxConfigBody); err != nil {
+			if tooLarge {
+				render.Status(r, http.StatusRequestEntityTooLarge)
+				render.JSON(w, r, newError("payload exceeds 16MB limit"))
+				return
+			}
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, ErrBadRequest)
 			return
 		}
-		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
-		return
+		if patchConfig == nil {
+			render.Status(r, http.StatusServiceUnavailable)
+			render.JSON(w, r, newError("config patch coordinator is unavailable"))
+			return
+		}
+		err := patchConfig(r.Context(), func(candidate *config.Config) {
+			applyConfigSchemaPatch(candidate.General, general)
+		})
+		if err != nil {
+			render.Status(r, http.StatusInternalServerError)
+			render.JSON(w, r, newError(err.Error()))
+			return
+		}
+		render.NoContent(w, r)
 	}
-
-	if general.AllowLan != nil {
-		listener.SetAllowLan(*general.AllowLan)
-	}
-
-	if general.SkipAuthPrefixes != nil {
-		inbound.SetSkipAuthPrefixes(*general.SkipAuthPrefixes)
-	}
-
-	if general.LanAllowedIPs != nil {
-		inbound.SetAllowedIPs(*general.LanAllowedIPs)
-	}
-
-	if general.LanDisAllowedIPs != nil {
-		inbound.SetDisAllowedIPs(*general.LanDisAllowedIPs)
-	}
-
-	if general.BindAddress != nil {
-		listener.SetBindAddress(*general.BindAddress)
-	}
-
-	if general.Sniffing != nil {
-		tunnel.SetSniffing(*general.Sniffing)
-	}
-
-	if general.TcpConcurrent != nil {
-		dialer.SetTcpConcurrent(*general.TcpConcurrent)
-	}
-
-	if general.InterfaceName != nil {
-		dialer.DefaultInterface.Store(*general.InterfaceName)
-	}
-
-	ports := listener.GetPorts()
-
-	listener.ReCreateHTTP(pointerOrDefault(general.Port, ports.Port), tunnel.Tunnel)
-	listener.ReCreateSocks(pointerOrDefault(general.SocksPort, ports.SocksPort), tunnel.Tunnel)
-	if err := errors.Join(
-		listener.ReCreateRedir(pointerOrDefault(general.RedirPort, ports.RedirPort), tunnel.Tunnel),
-		listener.ReCreateTProxy(pointerOrDefault(general.TProxyPort, ports.TProxyPort), tunnel.Tunnel),
-		listener.ReCreateMixed(pointerOrDefault(general.MixedPort, ports.MixedPort), tunnel.Tunnel),
-	); err != nil {
-		render.Status(r, http.StatusInternalServerError)
-		render.JSON(w, r, newError(err.Error()))
-		return
-	}
-	listener.ReCreateTun(pointerOrDefaultTun(general.Tun, listener.LastTunConf), tunnel.Tunnel)
-	listener.ReCreateShadowSocks(pointerOrDefault(general.ShadowSocksConfig, ports.ShadowSocksConfig), tunnel.Tunnel)
-	listener.ReCreateVmess(pointerOrDefault(general.VmessConfig, ports.VmessConfig), tunnel.Tunnel)
-	listener.ReCreateTuic(pointerOrDefaultTuicServer(general.TuicServer, listener.LastTuicConf), tunnel.Tunnel)
-
-	if general.Mode != nil {
-		tunnel.SetMode(*general.Mode)
-	}
-
-	if general.FindProcessMode != nil {
-		tunnel.SetFindProcessMode(*general.FindProcessMode)
-	}
-
-	if general.LogLevel != nil {
-		log.SetLevel(*general.LogLevel)
-	}
-
-	if general.IPv6 != nil {
-		resolver.DisableIPv6 = !*general.IPv6
-	}
-
-	render.NoContent(w, r)
 }
 
-func updateConfigs(w http.ResponseWriter, r *http.Request) {
-	req := struct {
-		Path    string `json:"path"`
-		Payload string `json:"payload"`
-	}{}
-	if err, tooLarge := decodeJSONBody(r, &req, maxConfigBody); err != nil {
-		if tooLarge {
-			render.Status(r, http.StatusRequestEntityTooLarge)
-			render.JSON(w, r, newError("payload exceeds 16MB limit"))
-			return
-		}
-		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
-		return
+func applyConfigSchemaPatch(candidate *config.General, patch *configSchema) {
+	if patch.AllowLan != nil {
+		candidate.AllowLan = *patch.AllowLan
 	}
+	if patch.BindAddress != nil {
+		candidate.BindAddress = *patch.BindAddress
+	}
+	candidate.Port = pointerOrDefault(patch.Port, candidate.Port)
+	candidate.SocksPort = pointerOrDefault(patch.SocksPort, candidate.SocksPort)
+	candidate.RedirPort = pointerOrDefault(patch.RedirPort, candidate.RedirPort)
+	candidate.TProxyPort = pointerOrDefault(patch.TProxyPort, candidate.TProxyPort)
+	candidate.MixedPort = pointerOrDefault(patch.MixedPort, candidate.MixedPort)
+	candidate.ShadowSocksConfig = pointerOrDefault(patch.ShadowSocksConfig, candidate.ShadowSocksConfig)
+	candidate.VmessConfig = pointerOrDefault(patch.VmessConfig, candidate.VmessConfig)
+	candidate.Tun = pointerOrDefaultTun(patch.Tun, candidate.Tun)
+	candidate.TuicServer = pointerOrDefaultTuicServer(patch.TuicServer, candidate.TuicServer)
+	if patch.SkipAuthPrefixes != nil {
+		candidate.SkipAuthPrefixes = *patch.SkipAuthPrefixes
+	}
+	if patch.LanAllowedIPs != nil {
+		candidate.LanAllowedIPs = *patch.LanAllowedIPs
+	}
+	if patch.LanDisAllowedIPs != nil {
+		candidate.LanDisAllowedIPs = *patch.LanDisAllowedIPs
+	}
+	if patch.Sniffing != nil {
+		candidate.Sniffing = *patch.Sniffing
+	}
+	if patch.TcpConcurrent != nil {
+		candidate.TCPConcurrent = *patch.TcpConcurrent
+	}
+	if patch.InterfaceName != nil {
+		candidate.Interface = *patch.InterfaceName
+	}
+	if patch.Mode != nil {
+		candidate.Mode = *patch.Mode
+	}
+	if patch.FindProcessMode != nil {
+		candidate.FindProcessMode = *patch.FindProcessMode
+	}
+	if patch.LogLevel != nil {
+		candidate.LogLevel = *patch.LogLevel
+	}
+	if patch.IPv6 != nil {
+		candidate.IPv6 = *patch.IPv6
+	}
+}
 
-	force := r.URL.Query().Get("force") == "true"
-	var cfg *config.Config
-	var err error
-
-	if req.Payload != "" {
-		cfg, err = executor.ParseWithBytes([]byte(req.Payload))
-		if err != nil {
+func updateConfigs(applyConfig ConfigApplyCallback) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		req := struct {
+			Path    string `json:"path"`
+			Payload string `json:"payload"`
+		}{}
+		if err, tooLarge := decodeJSONBody(r, &req, maxConfigBody); err != nil {
+			if tooLarge {
+				render.Status(r, http.StatusRequestEntityTooLarge)
+				render.JSON(w, r, newError("payload exceeds 16MB limit"))
+				return
+			}
 			render.Status(r, http.StatusBadRequest)
-			render.JSON(w, r, newError(err.Error()))
+			render.JSON(w, r, ErrBadRequest)
 			return
 		}
-	} else {
-		if req.Path == "" { // default path unneeded any safe check
-			req.Path = C.Path.Config()
+
+		force := r.URL.Query().Get("force") == "true"
+		var cfg *config.Config
+		var err error
+
+		if req.Payload != "" {
+			cfg, err = executor.ParseWithBytes([]byte(req.Payload))
+			if err != nil {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, newError(err.Error()))
+				return
+			}
 		} else {
-			if !filepath.IsAbs(req.Path) {
-				render.Status(r, http.StatusBadRequest)
-				render.JSON(w, r, newError("path is not a absolute path"))
-				return
+			if req.Path == "" { // default path unneeded any safe check
+				req.Path = C.Path.Config()
+			} else {
+				if !filepath.IsAbs(req.Path) {
+					render.Status(r, http.StatusBadRequest)
+					render.JSON(w, r, newError("path is not a absolute path"))
+					return
+				}
+
+				if !C.Path.IsSafePath(req.Path) {
+					render.Status(r, http.StatusBadRequest)
+					render.JSON(w, r, newError(C.Path.ErrNotSafePath(req.Path).Error()))
+					return
+				}
 			}
 
-			if !C.Path.IsSafePath(req.Path) {
+			cfg, err = executor.ParseWithPath(req.Path)
+			if err != nil {
 				render.Status(r, http.StatusBadRequest)
-				render.JSON(w, r, newError(C.Path.ErrNotSafePath(req.Path).Error()))
+				render.JSON(w, r, newError(err.Error()))
 				return
 			}
 		}
 
-		cfg, err = executor.ParseWithPath(req.Path)
-		if err != nil {
-			render.Status(r, http.StatusBadRequest)
+		if applyConfig == nil {
+			disposeErr := executor.DisposeParsedConfig(cfg)
+			render.Status(r, http.StatusServiceUnavailable)
+			render.JSON(w, r, newError(errors.Join(errors.New("config apply coordinator is unavailable"), disposeErr).Error()))
+			return
+		}
+		if err := applyConfig(r.Context(), cfg, force); err != nil {
+			render.Status(r, http.StatusInternalServerError)
 			render.JSON(w, r, newError(err.Error()))
 			return
 		}
+		render.NoContent(w, r)
 	}
-
-	if err := executor.ApplyConfig(cfg, force); err != nil {
-		render.Status(r, http.StatusInternalServerError)
-		render.JSON(w, r, newError(err.Error()))
-		return
-	}
-	render.NoContent(w, r)
 }
 
 func updateGeoDatabases(w http.ResponseWriter, r *http.Request) {
-	err := updater.UpdateGeoDatabases()
+	err := updater.UpdateGeoDatabasesContext(r.Context())
 	if err != nil {
 		log.Errorln("[GEO] update GEO databases failed: %v", err)
 		render.Status(r, http.StatusInternalServerError)

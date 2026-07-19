@@ -4,8 +4,8 @@ import (
 	"net/netip"
 
 	C "github.com/metacubex/mihomo/constant"
-	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/rules/common"
+	T "github.com/metacubex/mihomo/tunnel"
 )
 
 type RuleSet struct {
@@ -21,7 +21,7 @@ func (rs *RuleSet) RuleType() C.RuleType {
 }
 
 func (rs *RuleSet) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
-	if provider, ok := rs.getProvider(); ok {
+	if provider, ok := rs.getProvider(helper); ok {
 		if rs.isSrc {
 			metadata.SwapSrcDst()
 			defer metadata.SwapSrcDst()
@@ -59,9 +59,12 @@ func (rs *RuleSet) ProviderNames() []string {
 	return []string{rs.ruleProviderName}
 }
 
-func (rs *RuleSet) getProvider() (P.RuleProvider, bool) {
-	pp, ok := tunnel.RuleProviders()[rs.ruleProviderName]
-	return pp, ok
+func (rs *RuleSet) getProvider(helper C.RuleMatchHelper) (C.RuleProviderMatcher, bool) {
+	if helper.LookupRuleProvider != nil {
+		return helper.LookupRuleProvider(rs.ruleProviderName)
+	}
+	provider, ok := T.LookupRuleProvider(rs.ruleProviderName)
+	return provider, ok
 }
 
 func NewRuleSet(ruleProviderName string, adapter string, isSrc bool, noResolveIP bool) (*RuleSet, error) {
